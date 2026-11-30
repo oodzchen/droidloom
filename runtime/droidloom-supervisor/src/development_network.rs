@@ -17,6 +17,7 @@ use std::process::Stdio;
 
 use crate::development::DevelopmentError;
 use crate::dhcp_responder::{DhcpResponder, Lease};
+use crate::dns_forwarder::DnsForwarder;
 use crate::{CellSpec, HostAccessPort, NetworkMode, PortForward};
 
 const DEFAULT_HOST_IPV4: Ipv4Addr = Ipv4Addr::new(10, 177, 0, 1);
@@ -40,6 +41,7 @@ struct EffectiveNetwork {
     prefix_len: u8,
     cell_mac: String,
     dns: [Option<Ipv4Addr>; 4],
+    use_host_dns_forwarder: bool,
     allow_host_ports: Vec<HostAccessPort>,
     port_forwards: Vec<PortForward>,
     bridge_interface: Option<String>,
@@ -48,6 +50,7 @@ struct EffectiveNetwork {
 impl EffectiveNetwork {
     fn from_spec(spec: &CellSpec) -> Self {
         let cfg = spec.network.as_ref();
+        let mode = cfg.map_or(NetworkMode::Nat, |c| c.mode);
         let host_ipv4 = cfg.and_then(|c| c.host_ipv4).unwrap_or(DEFAULT_HOST_IPV4);
         let cell_ipv4 = cfg.and_then(|c| c.cell_ipv4).unwrap_or(DEFAULT_CELL_IPV4);
         let prefix_len = cfg.and_then(|c| c.prefix_len).unwrap_or(DEFAULT_PREFIX_LEN);
@@ -56,11 +59,16 @@ impl EffectiveNetwork {
             .unwrap_or(DEFAULT_CELL_MAC)
             .to_owned();
         let mut dns = [None; 4];
+        let mut use_host_dns_forwarder = false;
         match cfg.map(|c| c.dns.as_slice()) {
             Some(list) if !list.is_empty() => {
                 for (slot, addr) in dns.iter_mut().zip(list.iter().copied()) {
                     *slot = Some(addr);
                 }
+            }
+            _ if matches!(mode, NetworkMode::Nat | NetworkMode::Host) => {
+                dns[0] = Some(host_ipv4);
+                use_host_dns_forwarder = true;
             }
             _ => {
                 dns[0] = Some(DEFAULT_DNS[0]);
@@ -68,18 +76,24 @@ impl EffectiveNetwork {
             }
         }
         Self {
-            mode: cfg.map_or(NetworkMode::Nat, |c| c.mode),
+            mode,
             host_ipv4,
             cell_ipv4,
             prefix_len,
             cell_mac,
             dns,
+            use_host_dns_forwarder,
             allow_host_ports: cfg
                 .map(|c| c.allow_host_ports.clone())
                 .unwrap_or_default(),
             port_forwards: cfg.map(|c| c.port_forwards.clone()).unwrap_or_default(),
             bridge_interface: cfg.and_then(|c| c.bridge_interface.clone()),
         }
+    }
+
+    fn fallback_to_default_dns(&mut self) {
+        self.use_host_dns_forwarder = false;
+        self.dns = [Some(DEFAULT_DNS[0]), Some(DEFAULT_DNS[1]), None, None];
     }
 
     fn host_cidr(&self) -> String {
@@ -132,6 +146,7 @@ pub(crate) struct DevelopmentNetwork {
     resources: Vec<NetworkResource>,
     previous_ipv4_forward: Option<String>,
     dhcp: Option<DhcpResponder>,
+    dns_forwarder: Option<DnsForwarder>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,6 +168,7 @@ impl DevelopmentNetwork {
             resources: Vec::new(),
             previous_ipv4_forward: None,
             dhcp: None,
+            dns_forwarder: None,
         };
 
         if let Err(error) = network.setup() {
@@ -176,6 +192,7 @@ impl DevelopmentNetwork {
             NetworkMode::Bridge => self.setup_bridge_links(),
             NetworkMode::Nat | NetworkMode::Offline => {
                 self.setup_links()?;
+                self.start_dns_forwarder_if_enabled();
                 let lease = self.effective.lease();
                 self.dhcp = Some(
                     DhcpResponder::start(&self.names.host_interface, lease)
@@ -221,12 +238,31 @@ impl DevelopmentNetwork {
             }
         }
 
+        self.start_dns_forwarder_if_enabled();
         let lease = self.effective.lease();
         self.dhcp = Some(
             DhcpResponder::start(&self.names.host_interface, lease)
                 .map_err(|source| io_error("answer DHCP on the host anchor link", source))?,
         );
         Ok(())
+    }
+
+    fn start_dns_forwarder_if_enabled(&mut self) {
+        if !self.effective.use_host_dns_forwarder {
+            return;
+        }
+        match DnsForwarder::start(self.effective.host_ipv4) {
+            Ok(forwarder) => {
+                self.dns_forwarder = Some(forwarder);
+            }
+            Err(error) => {
+                eprintln!(
+                    "droidloom-supervisor: could not bind host DNS forwarder on {}:53 ({error}); falling back to default public resolvers",
+                    self.effective.host_ipv4
+                );
+                self.effective.fallback_to_default_dns();
+            }
+        }
     }
 
     fn setup_bridge_links(&mut self) -> Result<(), DevelopmentError> {
@@ -341,6 +377,7 @@ impl DevelopmentNetwork {
         let mut first_error = None;
         // Stop answering before the link goes away.
         self.dhcp = None;
+        self.dns_forwarder = None;
         let cell_cidr = self.effective.cell_cidr();
 
         while let Some(resource) = self.resources.pop() {
@@ -502,6 +539,16 @@ fn render_nftables_rules(names: &NetworkNames, effective: &EffectiveNetwork) -> 
         script,
         "\t\tiifname \"{host}\" ip saddr {cell_cidr} tcp sport 5555 ct state established accept"
     );
+    if effective.mode == NetworkMode::Nat && effective.use_host_dns_forwarder {
+        let _ = writeln!(
+            script,
+            "\t\tiifname \"{host}\" ip saddr {cell_cidr} ip daddr {host_ip}/32 udp dport 53 accept"
+        );
+        let _ = writeln!(
+            script,
+            "\t\tiifname \"{host}\" ip saddr {cell_cidr} ip daddr {host_ip}/32 tcp dport 53 accept"
+        );
+    }
     for port in &effective.allow_host_ports {
         let proto = port.protocol.as_nft_str();
         let _ = writeln!(
@@ -780,7 +827,46 @@ mod tests {
         assert_eq!(effective.cell_cidr(), "10.177.0.2/32");
         assert_eq!(format!("{}/{}", lease.server, lease.prefix_len), "10.177.0.1/30");
         assert_eq!(format!("{}/32", lease.client), "10.177.0.2/32");
-        assert_eq!(lease.dns_servers(), vec![DEFAULT_DNS[0], DEFAULT_DNS[1]]);
+        assert!(effective.use_host_dns_forwarder);
+        assert_eq!(lease.dns_servers(), vec![Ipv4Addr::new(10, 177, 0, 1)]);
+    }
+
+    #[test]
+    fn nat_mode_allows_gateway_dns_unless_custom_dns_is_configured() {
+        use crate::NetworkConfig;
+
+        let default_cell = spec(1000);
+        let names = NetworkNames::for_spec(&default_cell);
+        let effective = EffectiveNetwork::from_spec(&default_cell);
+        let rules = render_nftables_rules(&names, &effective);
+        assert!(rules.contains("ip daddr 10.177.0.1/32 udp dport 53 accept"));
+        assert!(rules.contains("ip daddr 10.177.0.1/32 tcp dport 53 accept"));
+
+        let mut custom_dns_cell = spec(1000);
+        custom_dns_cell.network = Some(NetworkConfig {
+            dns: vec![Ipv4Addr::new(9, 9, 9, 9)],
+            ..NetworkConfig::default()
+        });
+        let custom_effective = EffectiveNetwork::from_spec(&custom_dns_cell);
+        assert!(!custom_effective.use_host_dns_forwarder);
+        assert_eq!(
+            custom_effective.lease().dns_servers(),
+            vec![Ipv4Addr::new(9, 9, 9, 9)]
+        );
+        let custom_rules = render_nftables_rules(&names, &custom_effective);
+        assert!(!custom_rules.contains("dport 53 accept"));
+    }
+
+    #[test]
+    fn dns_forwarder_fallback_restores_default_public_resolvers() {
+        let mut effective = EffectiveNetwork::from_spec(&spec(1000));
+        assert!(effective.use_host_dns_forwarder);
+        effective.fallback_to_default_dns();
+        assert!(!effective.use_host_dns_forwarder);
+        assert_eq!(
+            effective.lease().dns_servers(),
+            vec![DEFAULT_DNS[0], DEFAULT_DNS[1]]
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod cpu_placement;
 pub mod development;
 mod development_network;
 mod dhcp_responder;
+mod dns_forwarder;
 mod filesystem_guard;
 pub mod gapps;
 pub mod host_gpu;
@@ -330,7 +331,7 @@ pub struct NetworkConfig {
     /// Locally administered unicast MAC address for `wlan0` (defaults to `02:64:6c:00:00:02`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_mac: Option<String>,
-    /// Up to 4 IPv4 DNS resolvers handed out via DHCP (defaults to `[1.1.1.1, 8.8.8.8]`).
+    /// Up to 4 IPv4 DNS resolvers handed out via DHCP (defaults to the host gateway DNS forwarder in NAT/host mode, falling back to `[1.1.1.1, 8.8.8.8]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns: Vec<Ipv4Addr>,
     /// Host ports explicitly reachable from Android (e.g. a local HTTP/SOCKS proxy).

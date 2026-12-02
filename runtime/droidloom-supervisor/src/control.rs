@@ -202,6 +202,12 @@ pub enum ControlRequest {
         /// Android density in dots per inch.
         dpi: u32,
     },
+    /// Sync Android's built-in display density to the host output's effective
+    /// density while the cell is already running, so WebView matches tasks.
+    SyncDisplayDpi {
+        /// Effective Android density in dots per inch.
+        dpi: u32,
+    },
     /// Turn Android's night mode on or off, to follow the host's theme.
     SetNightMode {
         /// Dark when true, light otherwise.
@@ -546,6 +552,7 @@ impl Daemon {
             } => self.application_icon(peer_uid, &component, user, size),
             ControlRequest::Display => self.display(peer_uid),
             ControlRequest::SetDpi { spec, dpi } => self.set_dpi(peer_uid, &spec, dpi),
+            ControlRequest::SyncDisplayDpi { dpi } => self.sync_display_dpi(peer_uid, dpi),
             ControlRequest::SetNightMode { night } => self.set_night_mode(peer_uid, night),
             ControlRequest::GamesDriver => self.games_driver(peer_uid),
             ControlRequest::SetGamesDriver { driver } => self.set_games_driver(peer_uid, driver),
@@ -1108,6 +1115,14 @@ impl Daemon {
             display: None,
             games_driver: None,
         })
+    }
+
+    fn sync_display_dpi(&self, peer_uid: u32, dpi: u32) -> Result<ControlResponse, ControlError> {
+        validate_display_density(dpi)?;
+        let active = self.require_active_cell(peer_uid, None)?;
+        let init_pid = active.ready_init(&self.progress)?;
+        set_dpi_in_cell(init_pid, dpi, &self.progress)?;
+        Ok(self.success(format!("synced Android display density to {dpi} dpi")))
     }
 
     fn set_night_mode(&self, peer_uid: u32, night: bool) -> Result<ControlResponse, ControlError> {

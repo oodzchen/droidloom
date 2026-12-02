@@ -9,12 +9,18 @@
 //! so a change reaches open windows at once.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -108,6 +114,78 @@ impl Densities {
     pub fn dpi(&self, output: Option<&str>, scale_120: u32) -> u32 {
         dpi(&self.file, output, scale_120)
     }
+}
+
+/// Asynchronously keeps Android's built-in Display 0 density aligned with the
+/// host output's effective task density, so WebView and native Android views
+/// render at the same scale without blocking the Wayland event loop.
+pub struct DisplayDensitySync {
+    pending: Arc<(Mutex<Option<u32>>, Condvar)>,
+}
+
+impl DisplayDensitySync {
+    /// Starts the background density synchronization worker.
+    pub fn new() -> Self {
+        let socket = env::var_os("DROIDLOOM_CONTROL_SOCKET")
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| PathBuf::from("/run/droidloom/control.sock"), PathBuf::from);
+        let pending = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
+        let worker_state = Arc::clone(&pending);
+        let _ = thread::Builder::new()
+            .name("droidloom-dpi-sync".into())
+            .spawn(move || run_display_density_sync(&socket, &worker_state));
+        Self { pending }
+    }
+
+    /// Queues `dpi` as the desired Display 0 density, coalescing rapid updates.
+    pub fn sync(&self, dpi: u32) {
+        if !DPI.contains(&dpi) {
+            return;
+        }
+        let (lock, notify) = &*self.pending;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(dpi);
+            notify.notify_one();
+        }
+    }
+}
+
+fn run_display_density_sync(socket: &Path, pending: &Arc<(Mutex<Option<u32>>, Condvar)>) {
+    let (lock, notify) = &**pending;
+    loop {
+        let dpi = {
+            let Ok(mut guard) = lock.lock() else {
+                return;
+            };
+            while guard.is_none() {
+                let Ok(next) = notify.wait(guard) else {
+                    return;
+                };
+                guard = next;
+            }
+            guard.take().unwrap_or(0)
+        };
+        if !DPI.contains(&dpi) {
+            continue;
+        }
+        if let Err(error) = send_sync_display_dpi(socket, dpi) {
+            eprintln!("Droidloom display density sync ({dpi} dpi): {error}");
+        }
+    }
+}
+
+fn send_sync_display_dpi(socket: &Path, dpi: u32) -> io::Result<()> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(130)))?;
+    let payload = format!("{{\"command\":\"sync_display_dpi\",\"dpi\":{dpi}}}\n");
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line)?;
+    Ok(())
 }
 
 fn dpi(file: &File, output: Option<&str>, scale_120: u32) -> u32 {

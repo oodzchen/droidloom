@@ -425,6 +425,7 @@ struct App {
     /// The task last given a density, and the density last sent for new tasks.
     density_task: Option<TaskObjectId>,
     new_task_density: Option<u32>,
+    display_density_sync: density::DisplayDensitySync,
     endpoint: Option<DenialEndpoint>,
     tasks: BTreeMap<TaskObjectId, TaskWindow>,
     task_work: readiness::Tasks,
@@ -647,6 +648,7 @@ impl App {
             .ok_or(PresenterError::Configuration("endpoint disappeared"))?
             .send_density(bootstrap, dpi)?;
         self.new_task_density = Some(dpi);
+        self.display_density_sync.sync(dpi);
         Ok(())
     }
 
@@ -3916,6 +3918,7 @@ fn run() -> Result<(), PresenterError> {
         titles: titles::Titles::new(env::var_os("XDG_DATA_HOME"), env::var_os("HOME")),
         density_task: None,
         new_task_density: None,
+        display_density_sync: density::DisplayDensitySync::new(),
         endpoint: None,
         tasks: BTreeMap::new(),
         task_work: readiness::Tasks::default(),
@@ -4170,11 +4173,14 @@ fn poll_sources(
     if descriptors
         .iter()
         .any(|event| Some(event.fd) == densities && event.revents & libc::POLLIN != 0)
-        && app.densities.changed()
     {
-        let objects: Vec<TaskObjectId> = app.tasks.keys().copied().collect();
-        for object in objects {
-            app.update_task_density(object)?;
+        if app.densities.changed() {
+            let objects: Vec<TaskObjectId> = app.tasks.keys().copied().collect();
+            for object in objects {
+                app.update_task_density(object)?;
+            }
+        } else if let Some(dpi) = app.new_task_density {
+            app.display_density_sync.sync(dpi);
         }
     }
     app.direct_input.notify_ready(descriptors);

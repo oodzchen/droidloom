@@ -74,6 +74,8 @@ pub type SharedSession = Arc<Mutex<Session>>;
 
 type SharedCallback = Arc<Mutex<Option<Strong<dyn IComposerCallback>>>>;
 type ConnectedDisplays = Arc<Mutex<BTreeSet<DisplayId>>>;
+/// Signalled when a display joins [`ConnectedDisplays`].
+type DisplayConnected = Arc<Condvar>;
 
 /// SurfaceFlinger wakes one period minus its default 1 ms phase offset
 /// before the vsync it composes for.
@@ -579,6 +581,7 @@ pub struct ComposerLifecycle {
     session: SharedSession,
     callback: SharedCallback,
     connected: ConnectedDisplays,
+    display_connected: DisplayConnected,
     gate: Arc<Mutex<()>>,
     vsync: VsyncScheduler,
 }
@@ -648,6 +651,7 @@ impl ComposerLifecycle {
         if !lock(&self.connected)?.insert(display) {
             return Err(service_error(ErrorCode::BadDisplay));
         }
+        self.display_connected.notify_all();
         if let Some(callback) = lock(&self.callback)?.as_ref() {
             callback.onHotplugEvent(aidl_display, DisplayHotplugEvent::CONNECTED)?;
         }
@@ -749,6 +753,7 @@ where
     buffer_factory: F,
     callback: SharedCallback,
     connected: ConnectedDisplays,
+    display_connected: DisplayConnected,
     lifecycle_gate: Arc<Mutex<()>>,
     vsync: VsyncScheduler,
     client_active: Arc<AtomicBool>,
@@ -770,6 +775,7 @@ where
             buffer_factory,
             callback,
             connected: Arc::new(Mutex::new(BTreeSet::new())),
+            display_connected: Arc::new(Condvar::new()),
             lifecycle_gate: Arc::new(Mutex::new(())),
             vsync,
             client_active: Arc::new(AtomicBool::new(false)),
@@ -784,6 +790,7 @@ where
             session: Arc::clone(&self.session),
             callback: Arc::clone(&self.callback),
             connected: Arc::clone(&self.connected),
+            display_connected: Arc::clone(&self.display_connected),
             gate: Arc::clone(&self.lifecycle_gate),
             vsync: self.vsync.clone(),
         }
@@ -819,6 +826,7 @@ where
             buffers: Mutex::new((self.buffer_factory)()),
             callback: Arc::clone(&self.callback),
             connected: Arc::clone(&self.connected),
+            display_connected: Arc::clone(&self.display_connected),
             lifecycle_gate: Arc::clone(&self.lifecycle_gate),
             vsync: self.vsync.clone(),
             lease: ClientLease(Arc::clone(&self.client_active)),
@@ -857,6 +865,7 @@ where
     buffers: Mutex<A>,
     callback: SharedCallback,
     connected: ConnectedDisplays,
+    display_connected: DisplayConnected,
     lifecycle_gate: Arc<Mutex<()>>,
     vsync: VsyncScheduler,
     lease: ClientLease,
@@ -1097,6 +1106,15 @@ where
     }
 
     fn registerCallback(&self, callback: &Strong<dyn IComposerCallback>) -> binder::Result<()> {
+        // SurfaceFlinger aborts when this call reports no display. At startup
+        // the bootstrap display waits for the host's first configure, which a
+        // compositor may send later than SurfaceFlinger gets here. A host that
+        // never sends one ends this process.
+        drop(
+            self.display_connected
+                .wait_while(lock(&self.connected)?, |connected| connected.is_empty())
+                .map_err(|_| service_error(ErrorCode::NoResources))?,
+        );
         let _gate = lock(&self.lifecycle_gate)?;
         let displays = {
             let connected = lock(&self.connected)?;

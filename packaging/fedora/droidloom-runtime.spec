@@ -84,6 +84,7 @@ fi
 /usr/lib/systemd/user/droidloom-gpu.socket
 /usr/lib/systemd/user/droidloom-recovery.service
 /usr/lib/systemd/user/droidloom.service
+/usr/share/desktop-directories/droidloom.directory
 /usr/share/doc/droidloom
 /usr/share/droidloom
 /usr/share/licenses/droidloom-runtime

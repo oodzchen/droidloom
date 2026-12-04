@@ -14,6 +14,7 @@ from .page_hardware import HardwarePage
 from .page_integration import IntegrationPage
 from .page_network import NetworkPage
 from .page_overview import OverviewPage
+from .page_privileges import PrivilegesPage
 from .page_storage import StoragePage
 from .widgets import (
     ElidingLabel,
@@ -33,6 +34,7 @@ PAGE_KEYS = [
     ("display", "显示"),
     ("integration", "集成"),
     ("apps", "应用"),
+    ("privileges", "权限"),
     ("diagnostics", "诊断"),
 ]
 
@@ -110,6 +112,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.page_display = DisplayOrientationPage()
         self.page_integration = IntegrationPage()
         self.page_apps = AppsApkPage()
+        self.page_privileges = PrivilegesPage()
         self.page_diagnostics = DiagnosticsPage()
 
         self._pages = [
@@ -120,6 +123,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.page_display,
             self.page_integration,
             self.page_apps,
+            self.page_privileges,
             self.page_diagnostics,
         ]
         for p in self._pages:

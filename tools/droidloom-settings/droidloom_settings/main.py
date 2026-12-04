@@ -16,7 +16,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--page",
-        choices=["overview", "network", "storage", "hardware", "display", "apps", "diagnostics"],
+        choices=[
+            "overview",
+            "network",
+            "storage",
+            "hardware",
+            "display",
+            "integration",
+            "apps",
+            "privileges",
+            "diagnostics",
+        ],
         default="overview",
         help="打开设置中心时默认定位的页面",
     )

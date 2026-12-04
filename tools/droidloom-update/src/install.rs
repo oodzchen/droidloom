@@ -82,6 +82,10 @@ const ALIASES: &[(&str, &str)] = &[
         "usr/share/polkit-1/actions/org.droidloom.credential.policy",
     ),
     (
+        "/usr/share/polkit-1/actions/org.droidloom.privilege.policy",
+        "usr/share/polkit-1/actions/org.droidloom.privilege.policy",
+    ),
+    (
         "/etc/polkit-1/rules.d/49-droidloom.rules",
         "etc/polkit-1/rules.d/49-droidloom.rules",
     ),

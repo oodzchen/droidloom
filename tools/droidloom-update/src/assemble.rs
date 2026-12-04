@@ -502,6 +502,7 @@ pub fn assemble_artifacts(
         ("packaging/ime/setup", "ime/setup"),
         ("packaging/home/setup", "ime/home-setup"),
         ("packaging/location/setup", "ime/location-setup"),
+        ("packaging/privilege/run", "ime/privilege-run"),
         (
             "android/framework/droidloom-home/droidloom-home.rc",
             "ime/droidloom-home.rc",
@@ -597,6 +598,10 @@ pub fn assemble_artifacts(
     copy(
         &repo.join("packaging/arch/org.droidloom.credential.policy"),
         &payload.join("usr/share/polkit-1/actions/org.droidloom.credential.policy"),
+    )?;
+    copy(
+        &repo.join("packaging/arch/org.droidloom.privilege.policy"),
+        &payload.join("usr/share/polkit-1/actions/org.droidloom.privilege.policy"),
     )?;
     Ok(())
 }

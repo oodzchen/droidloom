@@ -63,6 +63,10 @@ mod ui_mode;
 #[path = "games_driver.rs"]
 mod games_driver;
 
+#[path = "privilege.rs"]
+pub mod privilege;
+pub use privilege::{PrivilegeMode, PrivilegeStatusReport, PrivilegeTarget, ToolPrivilegeStatus};
+
 use progress::{LOG_HINT, Reporter};
 
 /// Default root-owned lifecycle socket.
@@ -219,6 +223,23 @@ pub enum ControlRequest {
     SetGamesDriver {
         /// The driver.
         driver: GlDriver,
+    },
+    /// Inspect configured and live privilege bridge status (`Shizuku`, `App Manager`).
+    PrivilegeStatus,
+    /// Set privilege mode (`off`, `adb`, or stealth `root`) for a supported tool.
+    /// Granting `root` requires host Polkit authentication for non-root callers.
+    SetPrivilege {
+        /// Target tool.
+        target: PrivilegeTarget,
+        /// Desired privilege level.
+        mode: PrivilegeMode,
+    },
+    /// Immediately revoke all `root` grants (resets to `off` and kills UID 0 daemons).
+    RevokeAllRoot,
+    /// Repair emulated external storage `cache/` and `files/` dirs for a package on host btrfs.
+    RepairAppExternalDirs {
+        /// Android package name.
+        package: String,
     },
 }
 
@@ -398,6 +419,9 @@ pub struct ControlResponse {
     /// The OpenGL driver games start with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub games_driver: Option<GlDriver>,
+    /// Container privilege bridge status report, when requested or updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileges: Option<PrivilegeStatusReport>,
 }
 
 /// Daemon filesystem and executable configuration.
@@ -443,6 +467,8 @@ struct ActiveCell {
     _fprintd_relay: Option<host_lock::Watch>,
     /// Answers Android's credential prompts with the host's screen lock.
     _credential_prompts: Option<host_lock::Watch>,
+    /// Applies persisted stealth privilege bridges after Android finishes booting.
+    _privilege_boot: Option<host_lock::Watch>,
 }
 impl ActiveCell {
     fn ready_init(&self, progress: &Reporter) -> Result<u32, ControlError> {
@@ -494,6 +520,7 @@ impl Daemon {
     fn handle(
         &mut self,
         peer_uid: u32,
+        peer_pid: u32,
         request: ControlRequest,
         file: Option<fs::File>,
     ) -> ControlResponse {
@@ -565,6 +592,14 @@ impl Daemon {
                 user,
                 action,
             } => self.application_action(peer_uid, &package, user, action),
+            ControlRequest::PrivilegeStatus => self.privilege_status(peer_uid),
+            ControlRequest::SetPrivilege { target, mode } => {
+                self.set_privilege(peer_uid, peer_pid, target, mode)
+            }
+            ControlRequest::RevokeAllRoot => self.revoke_all_root(peer_uid),
+            ControlRequest::RepairAppExternalDirs { package } => {
+                self.repair_app_external_dirs(peer_uid, &package)
+            }
         };
         result.unwrap_or_else(|error| self.failure(error.to_string()))
     }
@@ -596,6 +631,7 @@ impl Daemon {
             _host_lock: host_lock::start(&spec),
             _fprintd_relay: fprintd_relay::start(&spec),
             _credential_prompts: credential_prompt::start(&spec),
+            _privilege_boot: privilege::start_boot_reconcile(&spec),
         });
         self.last_exit = None;
         Ok(ControlResponse {
@@ -612,6 +648,7 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            privileges: None,
         })
     }
 
@@ -840,6 +877,7 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            privileges: None,
         })
     }
 
@@ -876,6 +914,7 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            privileges: None,
         })
     }
 
@@ -950,6 +989,7 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            privileges: None,
         })
     }
 
@@ -1113,6 +1153,7 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            privileges: None,
         })
     }
 
@@ -1151,6 +1192,99 @@ impl Daemon {
         games_driver::set(active.ready_init(&self.progress)?, driver)?;
         let mut response = self.success(format!("games start on {driver:?} from now on"));
         response.games_driver = Some(driver);
+        Ok(response)
+    }
+
+    fn default_or_active_spec(&self, peer_uid: u32) -> Result<(CellSpec, Option<u32>), ControlError> {
+        if let Some(active) = &self.active {
+            authorize_uid(peer_uid, active.spec.host_uid)?;
+            let init_pid = android_init_pid(&active.spec).ok().flatten();
+            return Ok((active.spec.clone(), init_pid));
+        }
+        let spec = load_authorized_spec(
+            peer_uid,
+            Path::new(DEFAULT_CELL_SPEC),
+            &self.config.spec_directory,
+        )?;
+        Ok((spec, None))
+    }
+
+    fn privilege_status(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        let (spec, init_pid) = self.default_or_active_spec(peer_uid)?;
+        let policy = privilege::load_policy()?;
+        let report = privilege::inspect_status(&spec, init_pid, &policy);
+        let mut response = self.success("cell privilege status");
+        response.privileges = Some(report);
+        Ok(response)
+    }
+
+    fn set_privilege(
+        &self,
+        peer_uid: u32,
+        peer_pid: u32,
+        target: PrivilegeTarget,
+        mode: PrivilegeMode,
+    ) -> Result<ControlResponse, ControlError> {
+        let (spec, init_pid) = self.default_or_active_spec(peer_uid)?;
+        if mode == PrivilegeMode::Root && peer_uid != 0 {
+            let caller_pid = (peer_pid > 0).then_some(peer_pid);
+            let msg = format!(
+                "Grant container-scoped stealth Root privilege to {}",
+                target.package()
+            );
+            credential_prompt::authorize_polkit_action(
+                spec.host_uid,
+                caller_pid,
+                privilege::POLKIT_ACTION_MANAGE_PRIVILEGES,
+                &msg,
+            )
+            .map_err(ControlError::Invalid)?;
+        }
+
+        let mut policy = privilege::load_policy()?;
+        policy.set_mode(target, mode);
+        privilege::save_policy(&policy)?;
+
+        let report = if let Some(pid) = init_pid {
+            privilege::apply_policy(&spec, pid, &policy)?
+        } else {
+            privilege::inspect_status(&spec, None, &policy)
+        };
+        let mut response = self.success(format!(
+            "set {} privilege mode to {}",
+            target.as_str(),
+            mode.as_str()
+        ));
+        response.privileges = Some(report);
+        Ok(response)
+    }
+
+    fn revoke_all_root(&self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
+        let (spec, init_pid) = self.default_or_active_spec(peer_uid)?;
+        let mut policy = privilege::load_policy()?;
+        policy.revoke_all_root();
+        privilege::save_policy(&policy)?;
+
+        let report = if let Some(pid) = init_pid {
+            privilege::apply_policy(&spec, pid, &policy)?
+        } else {
+            privilege::inspect_status(&spec, None, &policy)
+        };
+        let mut response = self.success("revoked all stealth Root grants");
+        response.privileges = Some(report);
+        Ok(response)
+    }
+
+    fn repair_app_external_dirs(
+        &self,
+        peer_uid: u32,
+        package: &str,
+    ) -> Result<ControlResponse, ControlError> {
+        let (spec, init_pid) = self.default_or_active_spec(peer_uid)?;
+        let detail = privilege::repair_app_external_dirs(&spec, package)?;
+        let policy = privilege::load_policy()?;
+        let mut response = self.success(detail);
+        response.privileges = Some(privilege::inspect_status(&spec, init_pid, &policy));
         Ok(response)
     }
 
@@ -1244,6 +1378,7 @@ impl Daemon {
             application: None,
             display: None,
             games_driver: None,
+            privileges: None,
         }
     }
 
@@ -1302,7 +1437,7 @@ fn run_loop(
             Ok((mut stream, _)) => {
                 let mut delegated = None;
                 let response = match receive_request(&mut stream) {
-                    Ok((peer_uid, request, file, streaming)) => {
+                    Ok((peer_uid, peer_pid, request, file, streaming)) => {
                         daemon.progress =
                             Reporter::new(&stream, streaming)?.with_shutdown(shutdown)?;
                         if matches!(request, ControlRequest::WatchApplications) {
@@ -1315,7 +1450,7 @@ fn run_loop(
                                 Err(error) => daemon.failure(error.to_string()),
                             }
                         } else {
-                            daemon.handle(peer_uid, request, file)
+                            daemon.handle(peer_uid, peer_pid, request, file)
                         }
                     }
                     Err(error) => daemon.failure(error.to_string()),
@@ -1460,14 +1595,16 @@ fn bind_listener(socket: &Path) -> Result<UnixListener, ControlError> {
 
 fn receive_request(
     stream: &mut UnixStream,
-) -> Result<(u32, ControlRequest, Option<fs::File>, bool), ControlError> {
+) -> Result<(u32, u32, ControlRequest, Option<fs::File>, bool), ControlError> {
     stream
         .set_read_timeout(Some(CLIENT_TIMEOUT))
         .map_err(|source| io_error("set lifecycle request timeout", source))?;
     stream
         .set_write_timeout(Some(CLIENT_TIMEOUT))
         .map_err(|source| io_error("set lifecycle response write timeout", source))?;
-    let peer_uid = peer_uid(stream)?;
+    let creds = peer_credentials(stream)?;
+    let peer_uid = creds.uid;
+    let peer_pid = u32::try_from(creds.pid).unwrap_or(0);
     let (first, file) = apk::receive_file(stream)?;
     let mut encoded = vec![first];
     stream
@@ -1495,7 +1632,7 @@ fn receive_request(
             "only install, backup and restore accept a file descriptor".into(),
         ));
     }
-    Ok((peer_uid, request, file, streaming))
+    Ok((peer_uid, peer_pid, request, file, streaming))
 }
 
 fn send_response(stream: &mut UnixStream, response: &ControlResponse) -> Result<(), ControlError> {
@@ -2160,7 +2297,7 @@ mod tests {
             fs::write(&path, b"PK\x03\x04test payload").unwrap();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let (_, request, file, streaming) = receive_request(&mut stream).unwrap();
+                let (_, _, request, file, streaming) = receive_request(&mut stream).unwrap();
                 assert_eq!(streaming, use_progress);
                 assert_eq!(request, ControlRequest::Install { user: 10 });
                 assert_eq!(apk::validate(&file.unwrap()).unwrap(), 16);
@@ -2183,6 +2320,7 @@ mod tests {
                         application: None,
                         display: None,
                         games_driver: None,
+                        privileges: None,
                     },
                 )
                 .unwrap();

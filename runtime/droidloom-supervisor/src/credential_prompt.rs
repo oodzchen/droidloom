@@ -38,6 +38,24 @@ pub(super) fn start(spec: &CellSpec) -> Option<Watch> {
     })
 }
 
+/// Authorize a host privilege action via Polkit using an active graphical user session subject.
+pub(super) fn authorize_polkit_action(
+    host_uid: u32,
+    caller_pid: Option<u32>,
+    action_id: &str,
+    message: &str,
+) -> Result<(), String> {
+    match future::block_on(polkit::authorize_action_async(
+        host_uid, caller_pid, action_id, message,
+    )) {
+        polkit::PolkitOutcome::Authorized => Ok(()),
+        polkit::PolkitOutcome::Cancelled => Err("authentication was cancelled".into()),
+        polkit::PolkitOutcome::Unavailable(reason) => {
+            Err(format!("polkit authorization unavailable: {reason}"))
+        }
+    }
+}
+
 async fn run(spec: &CellSpec, stop: &Async<OwnedFd>) {
     // Android may take a while to listen; each new failure is logged once.
     let mut last = String::new();
@@ -663,6 +681,79 @@ mod polkit {
         )
         .await;
         PolkitOutcome::Cancelled
+    }
+
+    pub(super) async fn authorize_action_async(
+        host_uid: u32,
+        caller_pid: Option<u32>,
+        action_id: &str,
+        message: &str,
+    ) -> PolkitOutcome {
+        let Ok(user_id) = i32::try_from(host_uid) else {
+            return PolkitOutcome::Unavailable("host UID out of polkit subject range".into());
+        };
+        let connection = match zbus::connection::Builder::system() {
+            Ok(builder) => match builder.method_timeout(AUTH_TIMEOUT).build().await {
+                Ok(conn) => conn,
+                Err(error) => return PolkitOutcome::Unavailable(error.to_string()),
+            },
+            Err(error) => return PolkitOutcome::Unavailable(error.to_string()),
+        };
+
+        let (_, cancel_probe) = match super::new_cancel_fd() {
+            Ok(pair) => pair,
+            Err(error) => return PolkitOutcome::Unavailable(error),
+        };
+        let Ok(cancel_async) = Async::new(cancel_probe) else {
+            return PolkitOutcome::Unavailable("cancel watcher failed".into());
+        };
+        let session_pid = if caller_pid.and_then(process_start_time).is_some() {
+            None
+        } else {
+            lookup_graphical_session_pid(&connection, host_uid, &cancel_async)
+                .await
+                .ok()
+                .flatten()
+        };
+        let Some((process_id, start_time)) = [caller_pid, session_pid]
+            .into_iter()
+            .flatten()
+            .find_map(|pid| process_start_time(pid).map(|start| (pid, start)))
+        else {
+            return PolkitOutcome::Unavailable(
+                "no host user process available for polkit subject".into(),
+            );
+        };
+
+        let authority = match Proxy::new(&connection, POLKIT, POLKIT_PATH, POLKIT_IFACE).await {
+            Ok(proxy) => proxy,
+            Err(error) => return PolkitOutcome::Unavailable(error.to_string()),
+        };
+
+        let mut details: HashMap<&str, &str> = HashMap::new();
+        if !message.is_empty() {
+            details.insert("polkit.message", message);
+        }
+        let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
+        subject_details.insert("pid", Value::from(process_id));
+        subject_details.insert("start-time", Value::from(start_time));
+        subject_details.insert("uid", Value::from(user_id));
+        let subject = ("unix-process", subject_details);
+        let cancellation_id = format!("droidloom-privilege-{}", std::process::id());
+
+        let reply: Result<(bool, bool, HashMap<String, String>), zbus::Error> = authority
+            .call(
+                "CheckAuthorization",
+                &(
+                    subject,
+                    action_id,
+                    details,
+                    ALLOW_USER_INTERACTION,
+                    cancellation_id.as_str(),
+                ),
+            )
+            .await;
+        classify_polkit_result(reply)
     }
 
     async fn lookup_graphical_session_pid(

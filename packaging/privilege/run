@@ -1,0 +1,205 @@
+#!/system/bin/sh
+# Container-local privileged daemon launcher managed by Android init.
+# Only runs targets explicitly enabled in host-written /dev/.droidloom-privilege-{root,adb}.
+set -eu
+
+export PATH="/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/vendor/bin:${PATH:-}"
+
+if [ "$#" -ne 2 ]; then
+    echo "droidloom-privilege-run: usage: $0 <shizuku|appmanager> <root|adb>" >&2
+    exit 2
+fi
+
+target="$1"
+mode="$2"
+
+case "$mode" in
+    root) policy_file="/dev/.droidloom-privilege-root" ;;
+    adb) policy_file="/dev/.droidloom-privilege-adb" ;;
+    *)
+        echo "droidloom-privilege-run: invalid mode: $mode" >&2
+        exit 2
+        ;;
+esac
+
+if [ ! -f "$policy_file" ]; then
+    exit 0
+fi
+
+shizuku_enabled="0"
+app_manager_enabled="0"
+am_port=""
+am_token=""
+
+while IFS='=' read -r key value || [ -n "$key" ]; do
+    key="${key%$(printf '\r')}"
+    value="${value%$(printf '\r')}"
+    case "$key" in
+        SHIZUKU) shizuku_enabled="$value" ;;
+        APP_MANAGER) app_manager_enabled="$value" ;;
+        AM_PORT) am_port="$value" ;;
+        AM_TOKEN) am_token="$value" ;;
+    esac
+done < "$policy_file"
+
+is_safe_apk_path() {
+    p="$1"
+    pkg="$2"
+    case "$p" in
+        ""|*".."*) return 1 ;;
+        /data/app/*/"$pkg"-*/base.apk|/data/app/"$pkg"-*/base.apk) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+find_proc_pid() {
+    proc_name="$1"
+    my_uid="$(id -u)"
+    for entry in /proc/[0-9]*; do
+        [ -d "$entry" ] || continue
+        pid="${entry##*/}"
+        [ -r "$entry/cmdline" ] || continue
+        cmd="$(tr '\0' ' ' < "$entry/cmdline" 2>/dev/null || true)"
+        case "$cmd" in
+            "$proc_name"|"$proc_name"\ *)
+                uid_line="$(grep '^Uid:' "$entry/status" 2>/dev/null || true)"
+                real_uid=""
+                for tok in $uid_line; do
+                    if [ "$tok" != "Uid:" ]; then
+                        real_uid="$tok"
+                        break
+                    fi
+                done
+                if [ "$real_uid" = "$my_uid" ]; then
+                    echo "$pid"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+run_shizuku() {
+    if [ "$shizuku_enabled" != "1" ]; then
+        exit 0
+    fi
+    pkg="moe.shizuku.privileged.api"
+    apk_path="$(cmd package path "$pkg" 2>/dev/null | tr -d '\r' | head -n 1 | sed 's/^package://')"
+    if ! is_safe_apk_path "$apk_path" "$pkg"; then
+        echo "droidloom-privilege-run: Shizuku APK path rejected or missing: $apk_path" >&2
+        exit 0
+    fi
+    apk_dir="${apk_path%/*}"
+    starter=""
+    for candidate in "$apk_dir/lib/arm64/libshizuku.so" "$apk_dir/lib/arm64-v8a/libshizuku.so"; do
+        if [ -f "$candidate" ]; then
+            starter="$candidate"
+            break
+        fi
+    done
+    if [ -z "$starter" ]; then
+        echo "droidloom-privilege-run: no libshizuku.so under $apk_dir" >&2
+        exit 1
+    fi
+
+    out="$("$starter" 2>&1 || true)"
+    printf '%s\n' "$out"
+
+    spid="$(printf '%s\n' "$out" | sed -n 's/^.*shizuku_server pid is \([0-9][0-9]*\).*$/\1/p' | head -n 1)"
+    if [ -z "$spid" ]; then
+        spid="$(find_proc_pid "shizuku_server" || true)"
+    fi
+    if [ -z "$spid" ] || [ ! -d "/proc/$spid" ]; then
+        echo "droidloom-privilege-run: shizuku_server did not stay running" >&2
+        exit 1
+    fi
+
+    # Stay alive under init's supervision so ctl.stop cleans up the whole cgroup.
+    while [ -d "/proc/$spid" ]; do
+        sleep 5
+    done
+}
+
+run_appmanager() {
+    if [ "$app_manager_enabled" != "1" ]; then
+        exit 0
+    fi
+    case "$am_port" in
+        ""|*[!0-9]*)
+            echo "droidloom-privilege-run: invalid AM_PORT" >&2
+            exit 1
+            ;;
+    esac
+    if [ "$am_port" -lt 1024 ] || [ "$am_port" -gt 65535 ]; then
+        echo "droidloom-privilege-run: out-of-range AM_PORT: $am_port" >&2
+        exit 1
+    fi
+    case "$am_token" in
+        ""|*[!A-Za-z0-9_-]*)
+            echo "droidloom-privilege-run: invalid AM_TOKEN" >&2
+            exit 1
+            ;;
+    esac
+
+    pkg="io.github.muntashirakon.AppManager"
+    apk_path="$(cmd package path "$pkg" 2>/dev/null | tr -d '\r' | head -n 1 | sed 's/^package://')"
+    if ! is_safe_apk_path "$apk_path" "$pkg"; then
+        echo "droidloom-privilege-run: AppManager APK path rejected or missing: $apk_path" >&2
+        exit 0
+    fi
+    apk_dir="${apk_path%/*}"
+    runner=""
+    for candidate in "$apk_dir/lib/arm64/librun_server.so" "$apk_dir/lib/arm64-v8a/librun_server.so"; do
+        if [ -f "$candidate" ]; then
+            runner="$candidate"
+            break
+        fi
+    done
+    if [ -z "$runner" ]; then
+        echo "droidloom-privilege-run: no librun_server.so under $apk_dir" >&2
+        exit 1
+    fi
+
+    cache_jar="/sdcard/Android/data/$pkg/cache/am.jar"
+    if [ ! -f "$cache_jar" ]; then
+        echo "droidloom-privilege-run: AppManager cache jars missing ($cache_jar); open AppManager once first" >&2
+        exit 0
+    fi
+
+    # Clear leftover jars from a different UID tier before starting.
+    rm -f /data/local/tmp/am.jar /data/local/tmp/main.jar /data/local/tmp/am.txt 2>/dev/null || true
+
+    "$runner" "$am_port" "$am_token" am.jar main.jar "$pkg" 0 0 </dev/null &
+    runner_pid="$!"
+    wait "$runner_pid" || true
+
+    spid=""
+    i=0
+    while [ "$i" -lt 20 ]; do
+        spid="$(find_proc_pid "am_local_server" || true)"
+        if [ -n "$spid" ] && [ -d "/proc/$spid" ]; then
+            break
+        fi
+        sleep 0.25
+        i=$((i + 1))
+    done
+    if [ -z "$spid" ] || [ ! -d "/proc/$spid" ]; then
+        echo "droidloom-privilege-run: am_local_server did not stay running" >&2
+        exit 1
+    fi
+
+    # Stay alive under init's supervision so ctl.stop cleans up the whole cgroup.
+    while [ -d "/proc/$spid" ]; do
+        sleep 5
+    done
+}
+
+case "$target" in
+    shizuku) run_shizuku ;;
+    appmanager) run_appmanager ;;
+    *)
+        echo "droidloom-privilege-run: unknown target: $target" >&2
+        exit 2
+        ;;
+esac

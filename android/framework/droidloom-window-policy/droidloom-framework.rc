@@ -79,6 +79,40 @@ service droidloom-location-setup /system/bin/sh /droidloom/ime/location-setup
     oneshot
     stdio_to_kmsg
 
+# Host-controlled privileged service bridges (disabled by default; started only via
+# host droidloomd after Polkit verification or explicit ADB mode selection).
+service droidloom-shizuku-root /system/bin/sh /droidloom/ime/privilege-run shizuku root
+    class late_start
+    user root
+    group root
+    disabled
+    oneshot
+    stdio_to_kmsg
+
+service droidloom-shizuku-adb /system/bin/sh /droidloom/ime/privilege-run shizuku adb
+    class late_start
+    user shell
+    group shell input log adb sdcard_rw ext_data_rw ext_obb_rw inet readproc
+    disabled
+    oneshot
+    stdio_to_kmsg
+
+service droidloom-appmanager-root /system/bin/sh /droidloom/ime/privilege-run appmanager root
+    class late_start
+    user root
+    group root
+    disabled
+    oneshot
+    stdio_to_kmsg
+
+service droidloom-appmanager-adb /system/bin/sh /droidloom/ime/privilege-run appmanager adb
+    class late_start
+    user shell
+    group shell input log adb sdcard_rw ext_data_rw ext_obb_rw inet readproc
+    disabled
+    oneshot
+    stdio_to_kmsg
+
 on property:sys.boot_completed=1
     start droidloom-ime-setup
     start droidloom-location-setup

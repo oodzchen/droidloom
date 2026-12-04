@@ -38,6 +38,7 @@ class ControlResponse:
     application: dict[str, Any] | None = None
     display: dict[str, Any] | None = None
     games_driver: str | None = None
+    privileges: dict[str, Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -56,6 +57,7 @@ class ControlResponse:
             application=data.get("application"),
             display=data.get("display"),
             games_driver=data.get("games_driver"),
+            privileges=data.get("privileges"),
             raw=data,
         )
 
@@ -251,6 +253,37 @@ class ControlClient:
 
     def set_games_driver(self, driver: str) -> ControlResponse:
         resp = self.request({"command": "set_games_driver", "driver": driver}, timeout=15.0)
+        if not resp.ok:
+            raise ControlError(resp.message)
+        return resp
+
+    def privilege_status(self) -> dict[str, Any]:
+        resp = self.request({"command": "privilege_status"}, timeout=20.0)
+        if not resp.ok:
+            raise ControlError(resp.message)
+        return resp.privileges or {}
+
+    def set_privilege(self, target: str, mode: str) -> ControlResponse:
+        # Polkit authorization prompt may stay open until user responds.
+        timeout = 310.0 if mode == "root" else 30.0
+        resp = self.request(
+            {"command": "set_privilege", "target": target, "mode": mode},
+            timeout=timeout,
+        )
+        if not resp.ok:
+            raise ControlError(resp.message)
+        return resp
+
+    def revoke_all_root(self) -> ControlResponse:
+        resp = self.request({"command": "revoke_all_root"}, timeout=30.0)
+        if not resp.ok:
+            raise ControlError(resp.message)
+        return resp
+
+    def repair_app_external_dirs(self, package: str) -> ControlResponse:
+        resp = self.request(
+            {"command": "repair_app_external_dirs", "package": package}, timeout=15.0
+        )
         if not resp.ok:
             raise ControlError(resp.message)
         return resp

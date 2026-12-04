@@ -88,5 +88,6 @@ fi
 /usr/share/droidloom
 /usr/share/licenses/droidloom-runtime
 /usr/share/polkit-1/actions/org.droidloom.credential.policy
+/usr/share/polkit-1/actions/org.droidloom.privilege.policy
 /usr/share/polkit-1/actions/org.droidloom.setup.policy
 /usr/share/selinux/packages/droidloom_fedora.pp

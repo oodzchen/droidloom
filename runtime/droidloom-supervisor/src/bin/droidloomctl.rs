@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use droidloom_supervisor::boot_notice::BootNotice;
 use droidloom_supervisor::control::{
     ControlError, ControlRequest, ControlResponse, DEFAULT_CELL_SPEC, DEFAULT_CONTROL_SOCKET,
-    request, request_with_progress,
+    PrivilegeMode, PrivilegeTarget, request, request_with_progress,
 };
 use droidloom_window_policy::{
     LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore, WindowPreference,
@@ -186,6 +186,63 @@ enum Command {
         #[arg(long)]
         package: Option<String>,
     },
+    /// Inspect or control container-scoped stealth privilege bridges.
+    Privilege {
+        #[command(subcommand)]
+        action: PrivilegeCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PrivilegeCommand {
+    /// Show configured and live status of Shizuku and App Manager.
+    Status,
+    /// Set target privilege mode (`off`, `adb`, or `root`).
+    Set {
+        /// Target bridge (`shizuku` or `app-manager`).
+        target: CliPrivilegeTarget,
+        /// Mode (`off`, `adb`, or `root`).
+        mode: CliPrivilegeMode,
+    },
+    /// Immediately revoke all stealth Root grants (`off` + kill UID 0 servers).
+    RevokeAll,
+    /// Create missing `cache/` and `files/` dirs in an app's external storage on host btrfs.
+    RepairStorage {
+        /// Android package name.
+        package: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum CliPrivilegeTarget {
+    Shizuku,
+    AppManager,
+}
+
+impl From<CliPrivilegeTarget> for PrivilegeTarget {
+    fn from(value: CliPrivilegeTarget) -> Self {
+        match value {
+            CliPrivilegeTarget::Shizuku => Self::Shizuku,
+            CliPrivilegeTarget::AppManager => Self::AppManager,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum CliPrivilegeMode {
+    Off,
+    Adb,
+    Root,
+}
+
+impl From<CliPrivilegeMode> for PrivilegeMode {
+    fn from(value: CliPrivilegeMode) -> Self {
+        match value {
+            CliPrivilegeMode::Off => Self::Off,
+            CliPrivilegeMode::Adb => Self::Adb,
+            CliPrivilegeMode::Root => Self::Root,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -331,6 +388,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
             Command::Applications { user } => ControlRequest::ListApplications { user },
             Command::Dpi { dpi, spec } => ControlRequest::SetDpi { spec, dpi },
+            Command::Privilege { action } => match action {
+                PrivilegeCommand::Status => ControlRequest::PrivilegeStatus,
+                PrivilegeCommand::Set { target, mode } => ControlRequest::SetPrivilege {
+                    target: target.into(),
+                    mode: mode.into(),
+                },
+                PrivilegeCommand::RevokeAll => ControlRequest::RevokeAllRoot,
+                PrivilegeCommand::RepairStorage { package } => {
+                    ControlRequest::RepairAppExternalDirs { package }
+                }
+            },
             Command::WindowMode {
                 mode,
                 width,
@@ -438,6 +506,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(applications) = &response.applications {
             for application in applications {
                 println!("{}\t{}", application.name, application.component);
+            }
+        }
+        if let Some(priv_report) = &response.privileges {
+            println!(
+                "no_su_enforced={} ro_debuggable={} active_root_count={}",
+                priv_report.no_su_enforced,
+                priv_report.ro_debuggable,
+                priv_report.active_root_count
+            );
+            for tool in &priv_report.tools {
+                println!(
+                    "  {}\tconfigured={}\tinstalled={}\trunning={}\tuid={}\tpid={}\tinit={}",
+                    tool.target.as_str(),
+                    tool.configured_mode.as_str(),
+                    tool.installed,
+                    tool.running,
+                    tool.running_uid
+                        .map_or_else(|| "-".to_owned(), |u| u.to_string()),
+                    tool.running_pid
+                        .map_or_else(|| "-".to_owned(), |p| p.to_string()),
+                    tool.init_state
+                );
             }
         }
     }

@@ -186,6 +186,10 @@ if [[ -f "$payload/usr/share/polkit-1/actions/org.droidloom.credential.policy" ]
     install -D -m 0644 "$payload/usr/share/polkit-1/actions/org.droidloom.credential.policy" \
         /usr/share/polkit-1/actions/org.droidloom.credential.policy
 fi
+if [[ -f "$payload/usr/share/polkit-1/actions/org.droidloom.privilege.policy" ]]; then
+    install -D -m 0644 "$payload/usr/share/polkit-1/actions/org.droidloom.privilege.policy" \
+        /usr/share/polkit-1/actions/org.droidloom.privilege.policy
+fi
 
 # Remove Droidloom's obsolete compositor-plugin integration. A running
 # compositor is deliberately left alone; this takes effect at its next normal

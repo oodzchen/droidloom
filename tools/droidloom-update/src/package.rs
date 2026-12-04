@@ -321,6 +321,10 @@ fn package_layout(
             "usr/share/polkit-1/actions/org.droidloom.credential.policy",
         ),
         (
+            "org.droidloom.privilege.policy",
+            "usr/share/polkit-1/actions/org.droidloom.privilege.policy",
+        ),
+        (
             "60-droidloom-upgrade.hook",
             "usr/share/libalpm/hooks/60-droidloom-upgrade.hook",
         ),

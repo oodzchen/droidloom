@@ -517,6 +517,10 @@ pub fn prepare_fedora_stage(
         repo.join("packaging/arch/org.droidloom.credential.policy"),
         polkit_actions.join("org.droidloom.credential.policy"),
     )?;
+    fs::copy(
+        repo.join("packaging/arch/org.droidloom.privilege.policy"),
+        polkit_actions.join("org.droidloom.privilege.policy"),
+    )?;
 
     if architecture == Architecture::Aarch64 {
         stage_aarch64_adreno_overrides(stage_runtime, stage_image)?;

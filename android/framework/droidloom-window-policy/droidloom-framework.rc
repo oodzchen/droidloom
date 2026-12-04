@@ -113,6 +113,14 @@ service droidloom-appmanager-adb /system/bin/sh /droidloom/ime/privilege-run app
     oneshot
     stdio_to_kmsg
 
+service droidloom-su-daemon /droidloom/ime/droidloom-su --daemon
+    class late_start
+    user root
+    group root
+    disabled
+    oneshot
+    stdio_to_kmsg
+
 on property:sys.boot_completed=1
     start droidloom-ime-setup
     start droidloom-location-setup

@@ -783,6 +783,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "droidloom-su"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "droidloom-supervisor"
 version = "0.1.0"
 dependencies = [

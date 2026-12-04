@@ -1,241 +1,266 @@
-"""Stealth privilege bridges (KernelSU-free Root/ADB), debloating, and per-app AppOps page."""
+"""Unified 3-tab stealth Root, freeze, and system debloat governance page."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..backend.control_client import ControlClient
 from ..backend.privilege_governance import (
-    MANAGED_APPOPS,
     SystemPackageState,
     apply_curated_system_debloat,
     get_max_cached_processes,
     list_third_party_packages,
-    query_app_governance,
     query_system_packages_state,
     set_app_frozen,
-    set_app_op_mode,
     set_max_cached_processes,
     set_system_package_enabled,
 )
 from .widgets import (
-    CollapsibleSection,
+    ElidingLabel,
     StatusIndicator,
+    ToggleSwitch,
     WorkerThread,
-    WrappingLabel,
-    make_section_card,
+    pixmap_from_bytes,
     set_button_role,
     set_pill_tone,
     show_message,
     spawn_worker,
-    style_table,
 )
+
+_INTERNAL_EXCLUDED_PKGS = {
+    "com.android.droidloom.home",
+    "com.android.droidloom.ime",
+}
+_KNOWN_DISPLAY_NAMES = {
+    "moe.shizuku.privileged.api": "Shizuku",
+    "io.github.muntashirakon.AppManager": "App Manager",
+}
+
+
+def _fallback_app_name(package: str) -> str:
+    if package in _KNOWN_DISPLAY_NAMES:
+        return _KNOWN_DISPLAY_NAMES[package]
+    tail = package.rsplit(".", 1)[-1].replace("_", " ").strip()
+    return tail or package
+
+
+def _make_divider() -> QtWidgets.QFrame:
+    line = QtWidgets.QFrame()
+    line.setObjectName("rowDivider")
+    line.setFixedHeight(1)
+    return line
+
+
+def _system_component_pixmap(title: str, size: int = 32) -> QtGui.QPixmap:
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(pm)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    painter.setBrush(QtGui.QColor(100, 116, 139, 44))
+    painter.setPen(QtGui.QPen(QtGui.QColor(148, 163, 184, 90), 1.0))
+    painter.drawRoundedRect(1, 1, size - 2, size - 2, 8, 8)
+    painter.setPen(QtGui.QColor(148, 163, 184, 230))
+    font = painter.font()
+    font.setBold(True)
+    font.setPointSize(max(9, size // 3))
+    painter.setFont(font)
+    ch = title.strip()[:1].upper() or "S"
+    painter.drawText(pm.rect(), QtCore.Qt.AlignmentFlag.AlignCenter, ch)
+    painter.end()
+    return pm
 
 
 class PrivilegesPage(QtWidgets.QWidget):
-    """Manage container-scoped stealth Root/ADB tools, system bloatware, and AppOps."""
+    """Full-height 3-tab list manager for stealth Root, app freeze, and system debloat."""
+
+    FULL_HEIGHT_PAGE = True
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.client = ControlClient()
         self._workers: list[WorkerThread] = []
         self._loaded_once = False
-        self._tool_controls: dict[str, dict[str, Any]] = {}
+        self._last_report: dict[str, Any] | None = None
+        self._app_meta: dict[str, dict[str, Any]] = {}
+        self._root_rows: dict[str, dict[str, Any]] = {}
+        self._freeze_rows: dict[str, dict[str, Any]] = {}
         self._sys_rows: list[SystemPackageState] = []
-        self._user_apps: list[tuple[str, bool]] = []
-        self._current_app_disabled = False
+        self._debloat_switches: dict[str, ToggleSwitch] = {}
 
         root = QtWidgets.QVBoxLayout(self)
-        root.setSpacing(14)
+        root.setContentsMargins(20, 12, 20, 14)
+        root.setSpacing(10)
 
-        # 1. Stealth Root & Privilege Bridges (replaces KernelSU)
-        priv_box, priv_lay = make_section_card(
-            "隐身 Root 与特权桥接（替代 KernelSU）",
-            "通过宿主机 Polkit 授权在 droidloom_t 沙箱内按需拉起服务端，不在 /system/xbin 放置任何 su 文件，可随时一键收回。",
-        )
-        summary_row = QtWidgets.QHBoxLayout()
-        summary_row.setSpacing(10)
-        self.root_count_pill = StatusIndicator("隐身 Root: 检查中...", "neutral")
-        self.security_pill = StatusIndicator("零 su 隔离: 检测中", "neutral")
-        self.revoke_all_btn = QtWidgets.QPushButton("一键收回全部 Root 授权")
-        set_button_role(self.revoke_all_btn, "danger")
-        self.revoke_all_btn.clicked.connect(self._revoke_all_root)
-        self.refresh_priv_btn = QtWidgets.QPushButton("刷新状态")
+        # Top compact status + global search bar
+        top_bar = QtWidgets.QHBoxLayout()
+        top_bar.setSpacing(10)
+        self.root_count_pill = StatusIndicator("隐身 Root: 检测中", "neutral")
+        self.security_pill = StatusIndicator("零 su 隔离", "neutral")
+        self.search_edit = QtWidgets.QLineEdit()
+        self.search_edit.setPlaceholderText("搜索应用或组件...")
+        self.search_edit.setMaximumWidth(230)
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        self.refresh_priv_btn = QtWidgets.QPushButton("刷新")
         self.refresh_priv_btn.clicked.connect(self.refresh_all)
-        summary_row.addWidget(self.root_count_pill)
-        summary_row.addWidget(self.security_pill)
-        summary_row.addStretch(1)
-        summary_row.addWidget(self.revoke_all_btn)
-        summary_row.addWidget(self.refresh_priv_btn)
-        priv_lay.addLayout(summary_row)
 
-        for target, title, hint in (
-            ("shizuku", "Shizuku", "moe.shizuku.privileged.api · 通用 App 授权总控"),
-            ("app_manager", "App Manager", "io.github.muntashirakon.AppManager · 跟踪器拦截/组件管理"),
-        ):
-            row_box = QtWidgets.QFrame()
-            row_box.setObjectName("subCard")
-            row_lay = QtWidgets.QVBoxLayout(row_box)
-            row_lay.setContentsMargins(12, 10, 12, 10)
-            row_lay.setSpacing(6)
+        top_bar.addWidget(self.root_count_pill)
+        top_bar.addWidget(self.security_pill)
+        top_bar.addStretch(1)
+        top_bar.addWidget(self.search_edit)
+        top_bar.addWidget(self.refresh_priv_btn)
+        root.addLayout(top_bar)
 
-            top = QtWidgets.QHBoxLayout()
-            top.setSpacing(10)
-            title_lbl = QtWidgets.QLabel(title)
-            f = title_lbl.font()
-            f.setBold(True)
-            title_lbl.setFont(f)
-            sub_lbl = QtWidgets.QLabel(hint)
-            sub_lbl.setProperty("muted", True)
-            status_pill = StatusIndicator("未检测", "neutral")
-            top.addWidget(title_lbl)
-            top.addWidget(sub_lbl, 1)
-            top.addWidget(status_pill)
-            row_lay.addLayout(top)
+        # Full-height borderless tab container
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setObjectName("flatTabs")
+        self.tabs.setDocumentMode(True)
 
-            ctrl = QtWidgets.QHBoxLayout()
-            ctrl.setSpacing(8)
-            detail_lbl = WrappingLabel("", muted=True)
-            mode_combo = QtWidgets.QComboBox()
-            mode_combo.addItem("关闭 (Off)", "off")
-            mode_combo.addItem("ADB 模式 (UID 2000)", "adb")
-            mode_combo.addItem("隐身 Root (UID 0)", "root")
+        # Tab 1: Unified Zygote Stealth Root
+        root_tab = QtWidgets.QWidget()
+        root_tab_lay = QtWidgets.QVBoxLayout(root_tab)
+        root_tab_lay.setContentsMargins(0, 8, 0, 0)
+        root_tab_lay.setSpacing(6)
+        root_act = QtWidgets.QHBoxLayout()
+        root_act.setSpacing(8)
+        self.root_tab_summary = QtWidgets.QLabel("已授权 0 项")
+        self.root_tab_summary.setProperty("muted", True)
+        self.revoke_all_btn = set_button_role(QtWidgets.QPushButton("全部收回"), "danger")
+        self.revoke_all_btn.clicked.connect(self._revoke_all_root)
+        root_act.addWidget(self.root_tab_summary)
+        root_act.addStretch(1)
+        root_act.addWidget(self.revoke_all_btn)
+        root_tab_lay.addLayout(root_act)
 
-            apply_btn = QtWidgets.QPushButton("应用模式")
-            set_button_role(apply_btn, "primary")
-            apply_btn.clicked.connect(
-                lambda _=False, t=target: self._apply_tool_mode(t)
-            )
-            revoke_btn = QtWidgets.QPushButton("停用")
-            revoke_btn.clicked.connect(
-                lambda _=False, t=target: self._set_tool_mode(t, "off")
-            )
+        self.root_scroll, self.root_list_layout = self._make_scroll_list()
+        root_tab_lay.addWidget(self.root_scroll, 1)
+        self.tabs.addTab(root_tab, "Root")
 
-            ctrl.addWidget(detail_lbl, 1)
-            ctrl.addWidget(mode_combo)
-            ctrl.addWidget(apply_btn)
-            ctrl.addWidget(revoke_btn)
-            if target == "app_manager":
-                repair_btn = QtWidgets.QPushButton("修复外部目录")
-                repair_btn.setToolTip(
-                    "宿主机 btrfs 下自动补齐 cache/ 与 files/ 目录及权限，解决切换模式无响应问题"
-                )
-                repair_btn.clicked.connect(
-                    lambda _=False: self._repair_external_dirs("io.github.muntashirakon.AppManager")
-                )
-                ctrl.addWidget(repair_btn)
-            row_lay.addLayout(ctrl)
-            priv_lay.addWidget(row_box)
+        # Tab 2: App Freeze
+        freeze_tab = QtWidgets.QWidget()
+        freeze_tab_lay = QtWidgets.QVBoxLayout(freeze_tab)
+        freeze_tab_lay.setContentsMargins(0, 8, 0, 0)
+        freeze_tab_lay.setSpacing(6)
+        freeze_act = QtWidgets.QHBoxLayout()
+        freeze_act.setSpacing(8)
+        self.freeze_tab_summary = QtWidgets.QLabel("已冻结 0 项")
+        self.freeze_tab_summary.setProperty("muted", True)
+        freeze_act.addWidget(self.freeze_tab_summary)
+        freeze_act.addStretch(1)
+        freeze_tab_lay.addLayout(freeze_act)
 
-            self._tool_controls[target] = {
-                "pill": status_pill,
-                "detail": detail_lbl,
-                "combo": mode_combo,
-                "apply": apply_btn,
-                "revoke": revoke_btn,
-            }
+        self.freeze_scroll, self.freeze_list_layout = self._make_scroll_list()
+        freeze_tab_lay.addWidget(self.freeze_scroll, 1)
+        self.tabs.addTab(freeze_tab, "冻结")
 
-        root.addWidget(priv_box)
-
-        # 2. Memory & Debloat Governance
-        mem_box, mem_lay = make_section_card(
-            "后台缓存与冗余系统包治理",
-            "限制空闲后台进程数并停用平板/桌面无用的蜂窝、广告与遥测服务，显著降低内存占用。",
-        )
-        cache_row = QtWidgets.QHBoxLayout()
-        cache_row.setSpacing(10)
-        cache_row.addWidget(QtWidgets.QLabel("最大缓存后台进程数:"))
+        # Tab 3: System Component Disable & Background Cache Cap
+        debloat_tab = QtWidgets.QWidget()
+        debloat_tab_lay = QtWidgets.QVBoxLayout(debloat_tab)
+        debloat_tab_lay.setContentsMargins(0, 8, 0, 0)
+        debloat_tab_lay.setSpacing(6)
+        debloat_act = QtWidgets.QHBoxLayout()
+        debloat_act.setSpacing(8)
+        debloat_act.addWidget(QtWidgets.QLabel("后台上限"))
         self.cached_spin = QtWidgets.QSpinBox()
         self.cached_spin.setRange(4, 32)
         self.cached_spin.setValue(10)
-        self.apply_cached_btn = QtWidgets.QPushButton("应用上限")
-        set_button_role(self.apply_cached_btn, "primary")
+        self.apply_cached_btn = set_button_role(QtWidgets.QPushButton("应用"), "primary")
         self.apply_cached_btn.clicked.connect(self._apply_cached_limit)
-        self.reset_cached_btn = QtWidgets.QPushButton("恢复默认")
+        self.reset_cached_btn = QtWidgets.QPushButton("默认")
         self.reset_cached_btn.clicked.connect(self._reset_cached_limit)
-        self.cached_state_lbl = QtWidgets.QLabel("当前: 未读取")
+        self.cached_state_lbl = QtWidgets.QLabel("当前: —")
         self.cached_state_lbl.setProperty("muted", True)
-        cache_row.addWidget(self.cached_spin)
-        cache_row.addWidget(self.apply_cached_btn)
-        cache_row.addWidget(self.reset_cached_btn)
-        cache_row.addWidget(self.cached_state_lbl, 1)
-        mem_lay.addLayout(cache_row)
-
-        self.debloat_section = CollapsibleSection(
-            "非手机/广告/遥测系统包精简（共 13 项）",
-            summary="加载中...",
-            expanded=False,
-        )
-        debloat_inner = self.debloat_section.body_layout()
-        db_btns = QtWidgets.QHBoxLayout()
-        self.debloat_apply_btn = QtWidgets.QPushButton("一键停用全部冗余包")
-        set_button_role(self.debloat_apply_btn, "primary")
+        self.debloat_tab_summary = QtWidgets.QLabel("")
+        self.debloat_tab_summary.setProperty("muted", True)
+        self.debloat_apply_btn = set_button_role(QtWidgets.QPushButton("全部停用"), "primary")
         self.debloat_apply_btn.clicked.connect(lambda: self._batch_debloat(True))
-        self.debloat_restore_btn = QtWidgets.QPushButton("全部恢复启用")
+        self.debloat_restore_btn = QtWidgets.QPushButton("全部恢复")
         self.debloat_restore_btn.clicked.connect(lambda: self._batch_debloat(False))
-        db_btns.addWidget(self.debloat_apply_btn)
-        db_btns.addWidget(self.debloat_restore_btn)
-        db_btns.addStretch(1)
-        debloat_inner.addLayout(db_btns)
 
-        self.sys_table = QtWidgets.QTableWidget(0, 4)
-        self.sys_table.setHorizontalHeaderLabels(["组件", "包名", "状态", "操作"])
-        style_table(self.sys_table)
-        hdr = self.sys_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.sys_table.setMinimumHeight(240)
-        debloat_inner.addWidget(self.sys_table)
-        mem_lay.addWidget(self.debloat_section)
-        root.addWidget(mem_box)
+        debloat_act.addWidget(self.cached_spin)
+        debloat_act.addWidget(self.apply_cached_btn)
+        debloat_act.addWidget(self.reset_cached_btn)
+        debloat_act.addWidget(self.cached_state_lbl)
+        debloat_act.addStretch(1)
+        debloat_act.addWidget(self.debloat_tab_summary)
+        debloat_act.addWidget(self.debloat_apply_btn)
+        debloat_act.addWidget(self.debloat_restore_btn)
+        debloat_tab_lay.addLayout(debloat_act)
 
-        # 3. Quick Per-App AppOps & Freeze Controls
-        app_box, app_lay = make_section_card(
-            "单应用快速限制（AppOps / 冻结）",
-            "无需等待外部界面即可直接限制已安装应用的后台运行、唤醒锁与剪贴板访问，或一键冻结。",
-        )
-        picker_row = QtWidgets.QHBoxLayout()
-        picker_row.setSpacing(8)
-        self.app_combo = QtWidgets.QComboBox()
-        self.app_combo.setMinimumWidth(240)
-        self.app_combo.currentIndexChanged.connect(lambda _idx: self._load_selected_app_ops())
-        self.reload_apps_btn = QtWidgets.QPushButton("刷新列表")
-        self.reload_apps_btn.clicked.connect(self._refresh_user_apps)
-        self.app_state_pill = StatusIndicator("未选择", "neutral")
-        self.freeze_btn = QtWidgets.QPushButton("冻结应用")
-        self.freeze_btn.clicked.connect(self._toggle_app_freeze)
-        self.repair_app_dir_btn = QtWidgets.QPushButton("修复外部目录")
-        self.repair_app_dir_btn.clicked.connect(
-            lambda: self._repair_external_dirs(self._selected_user_package())
-        )
-        picker_row.addWidget(self.app_combo, 1)
-        picker_row.addWidget(self.reload_apps_btn)
-        picker_row.addWidget(self.app_state_pill)
-        picker_row.addWidget(self.freeze_btn)
-        picker_row.addWidget(self.repair_app_dir_btn)
-        app_lay.addLayout(picker_row)
+        self.debloat_scroll, self.debloat_list_layout = self._make_scroll_list()
+        debloat_tab_lay.addWidget(self.debloat_scroll, 1)
+        self.tabs.addTab(debloat_tab, "停用")
 
-        ops_row = QtWidgets.QHBoxLayout()
-        ops_row.setSpacing(14)
-        self._op_checks: dict[str, QtWidgets.QCheckBox] = {}
-        for op, label, tip in MANAGED_APPOPS:
-            chk = QtWidgets.QCheckBox(label)
-            chk.setToolTip(tip)
-            self._op_checks[op] = chk
-            ops_row.addWidget(chk)
-        self.save_ops_btn = QtWidgets.QPushButton("应用权限设置")
-        set_button_role(self.save_ops_btn, "primary")
-        self.save_ops_btn.clicked.connect(self._save_selected_app_ops)
-        ops_row.addStretch(1)
-        ops_row.addWidget(self.save_ops_btn)
-        app_lay.addLayout(ops_row)
+        root.addWidget(self.tabs, 1)
 
-        root.addWidget(app_box)
-        root.addStretch(1)
+    def _make_scroll_list(self) -> tuple[QtWidgets.QScrollArea, QtWidgets.QVBoxLayout]:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        container = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 6, 4)
+        layout.setSpacing(0)
+        scroll.setWidget(container)
+        return scroll, layout
+
+    def _clear_layout(self, layout: QtWidgets.QLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _build_list_row(
+        self,
+        title: str,
+        package: str,
+        icon_pixmap: QtGui.QPixmap,
+        checked: bool,
+        on_toggle: Callable[[bool, ToggleSwitch], None],
+        tooltip: str = "",
+        enabled: bool = True,
+        tone: str = "accent",
+    ) -> tuple[QtWidgets.QWidget, ElidingLabel, ElidingLabel, ToggleSwitch]:
+        row = QtWidgets.QWidget()
+        row.setMinimumHeight(52)
+        if tooltip:
+            row.setToolTip(tooltip)
+        lay = QtWidgets.QHBoxLayout(row)
+        lay.setContentsMargins(4, 6, 8, 6)
+        lay.setSpacing(12)
+
+        icon_lbl = QtWidgets.QLabel()
+        icon_lbl.setFixedSize(32, 32)
+        icon_lbl.setPixmap(icon_pixmap)
+        lay.addWidget(icon_lbl)
+
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+        title_lbl = ElidingLabel(title)
+        title_font = title_lbl.font()
+        title_font.setBold(True)
+        title_lbl.setFont(title_font)
+
+        pkg_lbl = ElidingLabel(package, muted=True)
+        pkg_font = pkg_lbl.font()
+        pkg_font.setPointSize(max(8, pkg_font.pointSize() - 1))
+        pkg_lbl.setFont(pkg_font)
+
+        text_col.addWidget(title_lbl)
+        text_col.addWidget(pkg_lbl)
+        lay.addLayout(text_col, 1)
+
+        sw = ToggleSwitch(checked=checked, tone=tone)
+        sw.setEnabled(enabled)
+        sw.clicked.connect(lambda state, s=sw: on_toggle(state, s))
+        lay.addWidget(sw)
+
+        return row, title_lbl, pkg_lbl, sw
 
     def ensure_loaded(self) -> None:
         if not self._loaded_once:
@@ -244,8 +269,65 @@ class PrivilegesPage(QtWidgets.QWidget):
 
     def refresh_all(self) -> None:
         self._refresh_privilege_status()
+        self._refresh_apps_catalog()
         self._refresh_governance_state()
-        self._refresh_user_apps()
+
+    def _on_search_changed(self, _text: str) -> None:
+        self._rebuild_root_rows()
+        self._rebuild_freeze_rows()
+        self._rebuild_debloat_rows()
+
+    def set_app_catalog(self, catalog: dict[str, dict[str, Any]]) -> None:
+        """Populate cached app names, icons, and frozen flags (used by loader & tests)."""
+        self._app_meta = dict(catalog)
+        self._rebuild_root_rows()
+        self._rebuild_freeze_rows()
+
+    def _refresh_apps_catalog(self) -> None:
+        def fetch() -> dict[str, dict[str, Any]]:
+            ok_pkgs, pkgs, _msg = list_third_party_packages()
+            apps: list[dict[str, Any]] = []
+            icons: dict[str, bytes] = {}
+            try:
+                apps = self.client.list_applications()
+                comps = [str(a["component"]) for a in apps if a.get("component")]
+                if comps:
+                    icons = self.client.application_icons(comps, size=64)
+            except Exception:
+                apps = []
+                icons = {}
+
+            by_pkg: dict[str, dict[str, Any]] = {}
+            for app in apps:
+                pkg = str(app.get("package", "")).strip()
+                if not pkg:
+                    continue
+                comp = str(app.get("component", "")).strip()
+                by_pkg[pkg] = {
+                    "name": str(app.get("name", "")).strip() or _fallback_app_name(pkg),
+                    "package": pkg,
+                    "icon_bytes": icons.get(comp),
+                    "disabled": False,
+                    "third_party": True,
+                }
+
+            if ok_pkgs:
+                for pkg, disabled in pkgs:
+                    entry = by_pkg.get(pkg)
+                    if entry is None:
+                        by_pkg[pkg] = {
+                            "name": _fallback_app_name(pkg),
+                            "package": pkg,
+                            "icon_bytes": None,
+                            "disabled": disabled,
+                            "third_party": True,
+                        }
+                    else:
+                        entry["disabled"] = disabled
+
+            return by_pkg
+
+        spawn_worker(self, self._workers, fetch, self.set_app_catalog)
 
     def _refresh_privilege_status(self) -> None:
         spawn_worker(
@@ -259,90 +341,275 @@ class PrivilegesPage(QtWidgets.QWidget):
     def _render_privilege_report(self, report: dict[str, Any]) -> None:
         if not report:
             return
+        self._last_report = report
         root_cnt = int(report.get("active_root_count", 0))
         no_su = bool(report.get("no_su_enforced", True))
         ro_dbg = bool(report.get("ro_debuggable", False))
 
         if root_cnt > 0:
-            set_pill_tone(self.root_count_pill, f"隐身 Root 活跃: {root_cnt} 项 (UID 0)", "warn")
+            set_pill_tone(self.root_count_pill, f"隐身 Root: {root_cnt} 项", "warn")
         else:
-            set_pill_tone(self.root_count_pill, "隐身 Root: 0 项活跃", "ok")
+            set_pill_tone(self.root_count_pill, "隐身 Root: 未开启", "ok")
 
-        sec_txt = "零 su · 正式签名属性" if (no_su and not ro_dbg) else "检测到异常 Root 属性"
-        set_pill_tone(self.security_pill, sec_txt, "ok" if (no_su and not ro_dbg) else "err")
+        if no_su and not ro_dbg:
+            set_pill_tone(self.security_pill, "零 su 隔离", "ok")
+            self.security_pill.setToolTip("容器全局无 su 二进制，ro.debuggable=0")
+        else:
+            set_pill_tone(self.security_pill, "异常 Root 属性", "err")
+            self.security_pill.setToolTip("检测到 /system/*/su 或 ro.debuggable=1")
 
-        for tool in report.get("tools", []):
-            key = str(tool.get("target", ""))
-            ctrl = self._tool_controls.get(key)
-            if not ctrl:
+        self._rebuild_root_rows()
+
+    def _visible_app_entries(self, extra_pkgs: set[str] | None = None) -> list[dict[str, Any]]:
+        pkgs = set(self._app_meta.keys())
+        if extra_pkgs:
+            pkgs |= extra_pkgs
+        extra = extra_pkgs or set()
+
+        entries: list[dict[str, Any]] = []
+        for pkg in pkgs:
+            if pkg in _INTERNAL_EXCLUDED_PKGS and pkg not in extra:
                 continue
-            cfg_mode = str(tool.get("configured_mode", "off"))
-            installed = bool(tool.get("installed", False))
-            running = bool(tool.get("running", False))
-            uid = tool.get("running_uid")
-            pid = tool.get("running_pid")
-            token_ready = bool(tool.get("token_ready", True))
-            ext_ready = bool(tool.get("external_dirs_ready", True))
-            port = tool.get("port")
+            meta = self._app_meta.get(pkg, {})
+            entries.append(
+                {
+                    "package": pkg,
+                    "name": str(meta.get("name") or _fallback_app_name(pkg)),
+                    "icon_bytes": meta.get("icon_bytes"),
+                    "disabled": bool(meta.get("disabled", False)),
+                }
+            )
+        return entries
 
-            idx = ctrl["combo"].findData(cfg_mode)
-            if idx >= 0:
-                ctrl["combo"].setCurrentIndex(idx)
+    def _rebuild_root_rows(self) -> None:
+        self._clear_layout(self.root_list_layout)
+        self._root_rows.clear()
 
-            if not installed:
-                set_pill_tone(ctrl["pill"], "未安装", "neutral")
-            elif running and uid == 0:
-                set_pill_tone(ctrl["pill"], f"隐身 Root (UID 0 · PID {pid})", "warn")
-            elif running:
-                set_pill_tone(ctrl["pill"], f"ADB 模式 (UID {uid} · PID {pid})", "ok")
-            elif cfg_mode != "off":
-                set_pill_tone(ctrl["pill"], "服务已退出（点应用模式拉起）", "warn")
-            else:
-                set_pill_tone(ctrl["pill"], "已停止", "neutral")
+        report = self._last_report or {}
+        su_pkgs = {
+            str(app.get("package", ""))
+            for app in report.get("su_apps", [])
+            if app.get("package")
+        }
+        legacy_root_pkgs = {
+            ("moe.shizuku.privileged.api" if t.get("target") == "shizuku" else "io.github.muntashirakon.AppManager")
+            for t in report.get("tools", [])
+            if t.get("configured_mode") == "root" and t.get("target") in {"shizuku", "app_manager"}
+        }
+        root_pkgs = su_pkgs | legacy_root_pkgs
 
-            parts = [f"开机策略: {cfg_mode}"]
-            if key == "app_manager":
-                parts.append(f"端口 {port or 60001}")
-                parts.append("令牌/Jar 就绪" if token_ready else "未初始化（请先打开一次应用）")
-                parts.append("外部目录正常" if ext_ready else "外部目录缺失（可点击修复）")
-                if running and uid == 0:
-                    parts.append("直接打开即自动以 Root 模式运行（勿在 App 内点「更改模式→Root」，该项强检 su）")
-                elif cfg_mode == "root" and not running:
-                    parts.append("点击「应用模式」将自动校准配置并拉起 UID 0 服务")
-            ctrl["detail"].setText(" · ".join(parts))
+        all_entries = self._visible_app_entries(extra_pkgs=root_pkgs)
+        total_cnt = len(all_entries)
+        enabled_cnt = sum(1 for e in all_entries if e["package"] in root_pkgs)
+        self.root_tab_summary.setText(f"已授权 {enabled_cnt} / {total_cnt}")
 
-    def _apply_tool_mode(self, target: str) -> None:
-        ctrl = self._tool_controls[target]
-        mode = str(ctrl["combo"].currentData())
-        self._set_tool_mode(target, mode)
+        query = self.search_edit.text().strip().lower()
+        filtered = [
+            e
+            for e in all_entries
+            if not query or query in e["name"].lower() or query in e["package"].lower()
+        ]
+        filtered.sort(
+            key=lambda e: (0 if e["package"] in root_pkgs else 1, e["name"].lower(), e["package"].lower())
+        )
 
-    def _set_tool_mode(self, target: str, mode: str) -> None:
-        for ctrl in self._tool_controls.values():
-            ctrl["apply"].setEnabled(False)
-            ctrl["revoke"].setEnabled(False)
-        if mode == "root":
-            set_pill_tone(self._tool_controls[target]["pill"], "等待 Polkit 授权...", "info")
+        if not filtered:
+            self._add_empty_placeholder(self.root_list_layout, query)
+            return
 
-        def task():
-            return self.client.set_privilege(target, mode)
+        for idx, entry in enumerate(filtered):
+            if idx > 0:
+                self.root_list_layout.addWidget(_make_divider())
+            pkg = entry["package"]
+            checked = pkg in root_pkgs
+            row, title_lbl, pkg_lbl, sw = self._build_list_row(
+                title=entry["name"],
+                package=pkg,
+                icon_pixmap=pixmap_from_bytes(entry.get("icon_bytes"), 32),
+                checked=checked,
+                on_toggle=lambda state, s, p=pkg: self._on_root_toggled(p, state, s),
+                tone="accent",
+            )
+            self.root_list_layout.addWidget(row)
+            self._root_rows[pkg] = {
+                "widget": row,
+                "title": title_lbl,
+                "package_lbl": pkg_lbl,
+                "switch": sw,
+            }
+        self.root_list_layout.addStretch(1)
+
+    def _rebuild_freeze_rows(self) -> None:
+        self._clear_layout(self.freeze_list_layout)
+        self._freeze_rows.clear()
+
+        all_entries = self._visible_app_entries()
+        total_cnt = len(all_entries)
+        frozen_cnt = sum(1 for e in all_entries if e["disabled"])
+        self.freeze_tab_summary.setText(f"已冻结 {frozen_cnt} / {total_cnt}")
+
+        query = self.search_edit.text().strip().lower()
+        filtered = [
+            e
+            for e in all_entries
+            if not query or query in e["name"].lower() or query in e["package"].lower()
+        ]
+        filtered.sort(
+            key=lambda e: (0 if e["disabled"] else 1, e["name"].lower(), e["package"].lower())
+        )
+
+        if not filtered:
+            self._add_empty_placeholder(self.freeze_list_layout, query)
+            return
+
+        for idx, entry in enumerate(filtered):
+            if idx > 0:
+                self.freeze_list_layout.addWidget(_make_divider())
+            pkg = entry["package"]
+            frozen = bool(entry["disabled"])
+            row, title_lbl, pkg_lbl, sw = self._build_list_row(
+                title=entry["name"],
+                package=pkg,
+                icon_pixmap=pixmap_from_bytes(entry.get("icon_bytes"), 32),
+                checked=frozen,
+                on_toggle=lambda state, s, p=pkg: self._on_freeze_toggled(p, state, s),
+                tone="accent",
+            )
+            self.freeze_list_layout.addWidget(row)
+            self._freeze_rows[pkg] = {
+                "widget": row,
+                "title": title_lbl,
+                "package_lbl": pkg_lbl,
+                "switch": sw,
+            }
+        self.freeze_list_layout.addStretch(1)
+
+    def _rebuild_debloat_rows(self) -> None:
+        self._clear_layout(self.debloat_list_layout)
+        self._debloat_switches.clear()
+
+        installed_cnt = sum(1 for r in self._sys_rows if r.installed)
+        disabled_cnt = sum(1 for r in self._sys_rows if r.installed and not r.enabled)
+        if self._sys_rows:
+            self.debloat_tab_summary.setText(f"已停用 {disabled_cnt} / {installed_cnt}")
+
+        query = self.search_edit.text().strip().lower()
+        filtered = [
+            r
+            for r in self._sys_rows
+            if not query
+            or query in r.title.lower()
+            or query in r.package.lower()
+            or query in r.description.lower()
+        ]
+
+        if not filtered:
+            self._add_empty_placeholder(self.debloat_list_layout, query)
+            return
+
+        for idx, entry in enumerate(filtered):
+            if idx > 0:
+                self.debloat_list_layout.addWidget(_make_divider())
+            is_disabled = entry.installed and (not entry.enabled)
+            row, _title_lbl, _pkg_lbl, sw = self._build_list_row(
+                title=entry.title,
+                package=entry.package,
+                icon_pixmap=_system_component_pixmap(entry.title, 32),
+                checked=is_disabled,
+                on_toggle=lambda state, s, pkg=entry.package: self._on_debloat_toggled(pkg, state, s),
+                tooltip=entry.description,
+                enabled=entry.installed,
+                tone="ok",
+            )
+            self._debloat_switches[entry.package] = sw
+            self.debloat_list_layout.addWidget(row)
+        self.debloat_list_layout.addStretch(1)
+
+    def _add_empty_placeholder(self, layout: QtWidgets.QVBoxLayout, query: str) -> None:
+        empty_lbl = QtWidgets.QLabel("无匹配项" if query else "容器未运行或暂无数据")
+        empty_lbl.setProperty("muted", True)
+        empty_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        empty_lbl.setContentsMargins(0, 32, 0, 32)
+        layout.addWidget(empty_lbl)
+        layout.addStretch(1)
+
+    def _on_root_toggled(self, package: str, checked: bool, sw: ToggleSwitch) -> None:
+        sw.setEnabled(False)
+        if checked:
+            set_pill_tone(self.root_count_pill, "等待授权...", "info")
 
         def done(resp) -> None:
-            for ctrl in self._tool_controls.values():
-                ctrl["apply"].setEnabled(True)
-                ctrl["revoke"].setEnabled(True)
+            sw.setEnabled(True)
             if resp.privileges:
                 self._render_privilege_report(resp.privileges)
             else:
                 self._refresh_privilege_status()
 
         def fail(msg: str) -> None:
-            for ctrl in self._tool_controls.values():
-                ctrl["apply"].setEnabled(True)
-                ctrl["revoke"].setEnabled(True)
+            sw.setEnabled(True)
+            sw.set_checked_silent(not checked)
             self._refresh_privilege_status()
-            show_message(self, "特权设置", msg, is_error=True)
+            show_message(self, "Root 授权", msg, is_error=True)
 
-        spawn_worker(self, self._workers, task, done, fail)
+        spawn_worker(
+            self,
+            self._workers,
+            lambda: self.client.set_app_root(package, checked),
+            done,
+            fail,
+        )
+
+    def _on_freeze_toggled(self, package: str, frozen: bool, sw: ToggleSwitch) -> None:
+        sw.setEnabled(False)
+
+        def done(res) -> None:
+            sw.setEnabled(True)
+            ok, msg = res
+            if not ok:
+                sw.set_checked_silent(not frozen)
+                show_message(self, "冻结应用", msg, is_error=True)
+                return
+            if package in self._app_meta:
+                self._app_meta[package]["disabled"] = frozen
+            self._rebuild_freeze_rows()
+
+        def fail(err: str) -> None:
+            sw.setEnabled(True)
+            sw.set_checked_silent(not frozen)
+            show_message(self, "冻结应用", err, is_error=True)
+
+        spawn_worker(
+            self,
+            self._workers,
+            lambda: set_app_frozen(package, frozen),
+            done,
+            fail,
+        )
+
+    def _on_debloat_toggled(self, package: str, disable: bool, sw: ToggleSwitch) -> None:
+        sw.setEnabled(False)
+
+        def done(res) -> None:
+            sw.setEnabled(True)
+            ok, msg = res
+            if not ok:
+                sw.set_checked_silent(not disable)
+                show_message(self, "停用组件", msg, is_error=True)
+            else:
+                self._refresh_governance_state()
+
+        def fail(err: str) -> None:
+            sw.setEnabled(True)
+            sw.set_checked_silent(not disable)
+            show_message(self, "停用组件", err, is_error=True)
+
+        spawn_worker(
+            self,
+            self._workers,
+            lambda: set_system_package_enabled(package, not disable),
+            done,
+            fail,
+        )
 
     def _revoke_all_root(self) -> None:
         self.revoke_all_btn.setEnabled(False)
@@ -351,30 +618,13 @@ class PrivilegesPage(QtWidgets.QWidget):
             self.revoke_all_btn.setEnabled(True)
             if resp.privileges:
                 self._render_privilege_report(resp.privileges)
-            show_message(self, "收回授权", "已立即收回全部隐身 Root 授权并终止对应 UID 0 服务。")
+            show_message(self, "收回授权", "已立即收回全部隐身 Root 授权。")
 
         def fail(msg: str) -> None:
             self.revoke_all_btn.setEnabled(True)
             show_message(self, "收回授权", msg, is_error=True)
 
         spawn_worker(self, self._workers, self.client.revoke_all_root, done, fail)
-
-    def _repair_external_dirs(self, package: str) -> None:
-        if not package:
-            return
-
-        def done(resp) -> None:
-            if resp.privileges:
-                self._render_privilege_report(resp.privileges)
-            show_message(self, "外部存储目录修复", resp.message)
-
-        spawn_worker(
-            self,
-            self._workers,
-            lambda: self.client.repair_app_external_dirs(package),
-            done,
-            lambda msg: show_message(self, "外部存储目录修复", msg, is_error=True),
-        )
 
     def _refresh_governance_state(self) -> None:
         def fetch():
@@ -387,78 +637,58 @@ class PrivilegesPage(QtWidgets.QWidget):
             if ok_lim:
                 if limit_val is not None:
                     self.cached_spin.setValue(max(4, min(32, limit_val)))
-                    self.cached_state_lbl.setText(f"当前限制: {limit_val} 个")
+                    self.cached_state_lbl.setText(f"当前: {limit_val}")
                 else:
-                    self.cached_state_lbl.setText("当前: 系统默认 (32)")
+                    self.cached_state_lbl.setText("当前: 默认")
             else:
-                self.cached_state_lbl.setText("ADB 未连接")
+                self.cached_state_lbl.setText("当前: 未连接")
 
             if ok_sys:
-                self._sys_rows = rows
-                disabled_cnt = sum(1 for r in rows if r.installed and not r.enabled)
-                installed_cnt = sum(1 for r in rows if r.installed)
-                self.debloat_section.set_summary(f"已停用 {disabled_cnt}/{installed_cnt}")
-                self._populate_sys_table(rows)
+                self._render_debloat_rows(rows)
+            else:
+                self.debloat_tab_summary.setText("ADB 未连接")
 
         spawn_worker(self, self._workers, fetch, done)
 
-    def _populate_sys_table(self, rows: list[SystemPackageState]) -> None:
-        self.sys_table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            self.sys_table.setItem(i, 0, QtWidgets.QTableWidgetItem(row.title))
-            self.sys_table.setItem(i, 1, QtWidgets.QTableWidgetItem(row.package))
-            if not row.installed:
-                st_text = "未安装"
-            elif row.enabled:
-                st_text = "运行中"
-            else:
-                st_text = "已停用"
-            self.sys_table.setItem(i, 2, QtWidgets.QTableWidgetItem(st_text))
-            btn = QtWidgets.QPushButton("启用" if (row.installed and not row.enabled) else "停用")
-            btn.setEnabled(row.installed)
-            btn.clicked.connect(
-                lambda _=False, pkg=row.package, want_en=not row.enabled: self._toggle_sys_pkg(
-                    pkg, want_en
-                )
-            )
-            self.sys_table.setCellWidget(i, 3, btn)
-
-    def _toggle_sys_pkg(self, pkg: str, enable: bool) -> None:
-        spawn_worker(
-            self,
-            self._workers,
-            lambda: set_system_package_enabled(pkg, enable),
-            lambda res: (
-                self._refresh_governance_state(),
-                show_message(self, "系统包操作", res[1], is_error=not res[0])
-                if not res[0]
-                else None,
-            ),
-        )
+    def _render_debloat_rows(self, rows: list[SystemPackageState]) -> None:
+        self._sys_rows = rows
+        self._rebuild_debloat_rows()
 
     def _batch_debloat(self, disable: bool) -> None:
+        self.debloat_apply_btn.setEnabled(False)
+        self.debloat_restore_btn.setEnabled(False)
+
+        def done(res) -> None:
+            self.debloat_apply_btn.setEnabled(True)
+            self.debloat_restore_btn.setEnabled(True)
+            ok, msg = res
+            self._refresh_governance_state()
+            show_message(self, "系统组件", msg, is_error=not ok)
+
         spawn_worker(
             self,
             self._workers,
             lambda: apply_curated_system_debloat(disable),
-            lambda res: (
-                self._refresh_governance_state(),
-                show_message(self, "批量精简", res[1], is_error=not res[0]),
+            done,
+            lambda err: (
+                self.debloat_apply_btn.setEnabled(True),
+                self.debloat_restore_btn.setEnabled(True),
+                show_message(self, "系统组件", err, is_error=True),
             ),
         )
 
     def _apply_cached_limit(self) -> None:
-        val = self.cached_spin.value()
+        limit = int(self.cached_spin.value())
         spawn_worker(
             self,
             self._workers,
-            lambda: set_max_cached_processes(val),
+            lambda: set_max_cached_processes(limit),
             lambda res: (
                 self._refresh_governance_state(),
                 show_message(
                     self,
-                    "后台进程上限",
-                    f"已设置 max_cached_processes={val}" if res[0] else res[1],
+                    "后台上限",
+                    f"已设置最大缓存后台进程数 = {limit}" if res[0] else res[1],
                     is_error=not res[0],
                 ),
             ),
@@ -473,100 +703,9 @@ class PrivilegesPage(QtWidgets.QWidget):
                 self._refresh_governance_state(),
                 show_message(
                     self,
-                    "后台进程上限",
+                    "后台上限",
                     "已恢复 Android 默认后台上限" if res[0] else res[1],
                     is_error=not res[0],
                 ),
-            ),
-        )
-
-    def _selected_user_package(self) -> str:
-        data = self.app_combo.currentData()
-        return str(data) if data else ""
-
-    def _refresh_user_apps(self) -> None:
-        def done(res) -> None:
-            ok, pkgs, _msg = res
-            if not ok:
-                return
-            prev = self._selected_user_package()
-            self._user_apps = pkgs
-            self.app_combo.blockSignals(True)
-            self.app_combo.clear()
-            for pkg, disabled in pkgs:
-                label = f"{pkg} [已冻结]" if disabled else pkg
-                self.app_combo.addItem(label, pkg)
-            if prev:
-                idx = self.app_combo.findData(prev)
-                if idx >= 0:
-                    self.app_combo.setCurrentIndex(idx)
-            self.app_combo.blockSignals(False)
-            self._load_selected_app_ops()
-
-        spawn_worker(self, self._workers, list_third_party_packages, done)
-
-    def _load_selected_app_ops(self) -> None:
-        pkg = self._selected_user_package()
-        if not pkg:
-            set_pill_tone(self.app_state_pill, "无用户应用", "neutral")
-            return
-
-        def done(res) -> None:
-            ok, info, msg = res
-            if not ok:
-                set_pill_tone(self.app_state_pill, msg or "读取失败", "warn")
-                return
-            disabled = bool(info.get("disabled", False))
-            self._current_app_disabled = disabled
-            set_pill_tone(
-                self.app_state_pill,
-                "已冻结" if disabled else "正常启用",
-                "warn" if disabled else "ok",
-            )
-            self.freeze_btn.setText("解冻应用" if disabled else "冻结应用")
-            ops = info.get("ops", {})
-            for op, chk in self._op_checks.items():
-                mode = str(ops.get(op, "allow")).lower()
-                chk.setChecked(mode in {"allow", "default"})
-
-        spawn_worker(self, self._workers, lambda: query_app_governance(pkg), done)
-
-    def _toggle_app_freeze(self) -> None:
-        pkg = self._selected_user_package()
-        if not pkg:
-            return
-        target_freeze = not self._current_app_disabled
-        spawn_worker(
-            self,
-            self._workers,
-            lambda: set_app_frozen(pkg, target_freeze),
-            lambda res: (
-                self._refresh_user_apps(),
-                show_message(self, "冻结/解冻", res[1], is_error=not res[0])
-                if not res[0]
-                else None,
-            ),
-        )
-
-    def _save_selected_app_ops(self) -> None:
-        pkg = self._selected_user_package()
-        if not pkg:
-            return
-        desired = {op: chk.isChecked() for op, chk in self._op_checks.items()}
-
-        def task() -> tuple[bool, str]:
-            for op, allow in desired.items():
-                ok, msg = set_app_op_mode(pkg, op, allow)
-                if not ok:
-                    return False, f"{op}: {msg}"
-            return True, f"已更新 {pkg} 的后台/权限限制"
-
-        spawn_worker(
-            self,
-            self._workers,
-            task,
-            lambda res: (
-                self._load_selected_app_ops(),
-                show_message(self, "应用权限设置", res[1], is_error=not res[0]),
             ),
         )

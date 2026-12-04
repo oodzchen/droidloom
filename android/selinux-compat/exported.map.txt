@@ -5,6 +5,7 @@ LIBC {
     openat;
     openat64;
     readlink;
+    setresgid;
 };
 
 LIBSELINUX_R {

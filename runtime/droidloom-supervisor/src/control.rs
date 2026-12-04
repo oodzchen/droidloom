@@ -65,7 +65,9 @@ mod games_driver;
 
 #[path = "privilege.rs"]
 pub mod privilege;
-pub use privilege::{PrivilegeMode, PrivilegeStatusReport, PrivilegeTarget, ToolPrivilegeStatus};
+pub use privilege::{
+    PrivilegeMode, PrivilegeStatusReport, PrivilegeTarget, SuAppStatus, ToolPrivilegeStatus,
+};
 
 use progress::{LOG_HINT, Reporter};
 
@@ -236,6 +238,13 @@ pub enum ControlRequest {
     },
     /// Immediately revoke all `root` grants (resets to `off` and kills UID 0 daemons).
     RevokeAllRoot,
+    /// Grant or revoke container-scoped per-app stealth `su` (Root) for an arbitrary package.
+    SetAppRoot {
+        /// Android package name.
+        package: String,
+        /// Whether stealth `su` is enabled for this package.
+        enabled: bool,
+    },
     /// Repair emulated external storage `cache/` and `files/` dirs for a package on host btrfs.
     RepairAppExternalDirs {
         /// Android package name.
@@ -597,6 +606,9 @@ impl Daemon {
                 self.set_privilege(peer_uid, peer_pid, target, mode)
             }
             ControlRequest::RevokeAllRoot => self.revoke_all_root(peer_uid),
+            ControlRequest::SetAppRoot { package, enabled } => {
+                self.set_app_root(peer_uid, peer_pid, &package, enabled)
+            }
             ControlRequest::RepairAppExternalDirs { package } => {
                 self.repair_app_external_dirs(peer_uid, &package)
             }
@@ -1271,6 +1283,54 @@ impl Daemon {
             privilege::inspect_status(&spec, None, &policy)
         };
         let mut response = self.success("revoked all stealth Root grants");
+        response.privileges = Some(report);
+        Ok(response)
+    }
+
+    fn set_app_root(
+        &self,
+        peer_uid: u32,
+        peer_pid: u32,
+        package: &str,
+        enabled: bool,
+    ) -> Result<ControlResponse, ControlError> {
+        validate_package(package)?;
+        let (spec, init_pid) = self.default_or_active_spec(peer_uid)?;
+        if enabled && peer_uid != 0 {
+            let caller_pid = (peer_pid > 0).then_some(peer_pid);
+            let msg = format!(
+                "Grant container-scoped stealth su (Root) access to {package}"
+            );
+            credential_prompt::authorize_polkit_action(
+                spec.host_uid,
+                caller_pid,
+                privilege::POLKIT_ACTION_MANAGE_PRIVILEGES,
+                &msg,
+            )
+            .map_err(ControlError::Invalid)?;
+        }
+
+        let mut policy = privilege::load_policy()?;
+        if enabled {
+            policy.grant_app_root(package);
+        } else {
+            policy.revoke_app_root(package);
+        }
+        // Keep unified Zygote stealth `su` clean by clearing any legacy bridge entry for the same package.
+        for target in [PrivilegeTarget::Shizuku, PrivilegeTarget::AppManager] {
+            if target.package() == package && policy.mode_for(target) != PrivilegeMode::Off {
+                policy.set_mode(target, PrivilegeMode::Off);
+            }
+        }
+        privilege::save_policy(&policy)?;
+
+        let report = if let Some(pid) = init_pid {
+            privilege::apply_policy(&spec, pid, &policy)?
+        } else {
+            privilege::inspect_status(&spec, None, &policy)
+        };
+        let verb = if enabled { "granted" } else { "revoked" };
+        let mut response = self.success(format!("{verb} stealth su root for {package}"));
         response.privileges = Some(report);
         Ok(response)
     }

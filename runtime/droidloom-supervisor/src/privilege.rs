@@ -7,6 +7,7 @@
 //! when invoked by a non-root caller; revoking back to `Off` or `Adb` is always
 //! immediate and tears down any residual UID 0 daemon processes inside the cell.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
@@ -94,6 +95,9 @@ pub struct PrivilegePolicy {
     /// Configured privilege mode for App Manager.
     #[serde(default)]
     pub app_manager: PrivilegeMode,
+    /// Arbitrary Android packages granted per-app mount-namespace stealth `su`.
+    #[serde(default)]
+    pub su_packages: Vec<String>,
 }
 
 impl Default for PrivilegePolicy {
@@ -102,6 +106,7 @@ impl Default for PrivilegePolicy {
             schema: 1,
             shizuku: PrivilegeMode::Off,
             app_manager: PrivilegeMode::Off,
+            su_packages: Vec::new(),
         }
     }
 }
@@ -123,7 +128,25 @@ impl PrivilegePolicy {
         }
     }
 
-    /// Downgrade every `Root` entry back to `Off`; returns `true` if any changed.
+    /// Add `package` to the stealth `su` allowlist (sorted, deduplicated).
+    pub fn grant_app_root(&mut self, package: &str) -> bool {
+        if self.su_packages.iter().any(|existing| existing == package) {
+            return false;
+        }
+        self.su_packages.push(package.to_owned());
+        self.su_packages.sort();
+        self.su_packages.dedup();
+        true
+    }
+
+    /// Remove `package` from the stealth `su` allowlist; returns `true` if present.
+    pub fn revoke_app_root(&mut self, package: &str) -> bool {
+        let before = self.su_packages.len();
+        self.su_packages.retain(|existing| existing != package);
+        self.su_packages.len() != before
+    }
+
+    /// Downgrade every `Root` entry back to `Off` and clear per-app `su` grants.
     pub fn revoke_all_root(&mut self) -> bool {
         let mut changed = false;
         if self.shizuku == PrivilegeMode::Root {
@@ -134,13 +157,33 @@ impl PrivilegePolicy {
             self.app_manager = PrivilegeMode::Off;
             changed = true;
         }
+        if !self.su_packages.is_empty() {
+            self.su_packages.clear();
+            changed = true;
+        }
         changed
     }
 
-    /// Return `true` when at least one tool is not `Off`.
+    /// Return `true` when at least one tool or per-app `su` grant is enabled.
     pub fn has_any_enabled(&self) -> bool {
-        self.shizuku != PrivilegeMode::Off || self.app_manager != PrivilegeMode::Off
+        self.shizuku != PrivilegeMode::Off
+            || self.app_manager != PrivilegeMode::Off
+            || !self.su_packages.is_empty()
     }
+}
+
+/// Live privilege status for an arbitrary package granted stealth `su`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SuAppStatus {
+    /// Android package name.
+    pub package: String,
+    /// Resolved Android app UID (`>= 10000`), if installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// Whether the package is installed inside the cell.
+    pub installed: bool,
+    /// Whether an app process for this package is currently running.
+    pub running: bool,
 }
 
 /// Live privilege status for one target tool inside the Android cell.
@@ -182,6 +225,18 @@ pub struct PrivilegeStatusReport {
     pub active_root_count: usize,
     /// Per-tool status breakdown.
     pub tools: Vec<ToolPrivilegeStatus>,
+    /// True when container-scoped `droidloom-su --daemon` is active at UID `0`.
+    #[serde(default)]
+    pub su_daemon_running: bool,
+    /// Host PID of `droidloom-su --daemon`, if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub su_daemon_pid: Option<u32>,
+    /// True when `/droidloom/ime/droidloom-su` is installed inside the cell.
+    #[serde(default)]
+    pub su_hook_ready: bool,
+    /// Arbitrary packages granted per-app stealth `su`.
+    #[serde(default)]
+    pub su_apps: Vec<SuAppStatus>,
 }
 
 pub(super) fn load_policy() -> Result<PrivilegePolicy, ControlError> {
@@ -597,6 +652,146 @@ fn cell_file_exists(init_pid: u32, path: &str) -> bool {
     PathBuf::from(format!("/proc/{init_pid}/root/{rel}")).exists()
 }
 
+fn parse_packages_list(raw: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pkg) = parts.next() else {
+            continue;
+        };
+        let Some(uid_str) = parts.next() else {
+            continue;
+        };
+        if let Ok(uid) = uid_str.parse::<u32>() {
+            map.insert(pkg.to_owned(), uid);
+        }
+    }
+    map
+}
+
+fn parse_package_uid_list(raw: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("package:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(pkg) = parts.next() else {
+            continue;
+        };
+        for tok in parts {
+            if let Some(uid_str) = tok.strip_prefix("uid:")
+                && let Ok(uid) = uid_str.parse::<u32>()
+            {
+                map.insert(pkg.to_owned(), uid);
+                break;
+            }
+        }
+    }
+    map
+}
+
+fn resolve_package_uids(spec: &CellSpec, init_pid: Option<u32>) -> HashMap<String, u32> {
+    for rel in ["data/system/packages.list", "system/packages.list"] {
+        let candidate = spec.data_dir.join(rel);
+        if let Ok(raw) = fs::read_to_string(&candidate) {
+            let parsed = parse_packages_list(&raw);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    if let Some(pid) = init_pid
+        && let Ok(out) = in_cell(pid, &["/system/bin/cmd", "package", "list", "packages", "-U"])
+    {
+        return parse_package_uid_list(&out);
+    }
+    HashMap::new()
+}
+
+fn find_su_daemon_procs(init_pid: u32) -> Vec<ObservedProc> {
+    let Some(cell_ns) = read_pid_ns(init_pid) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return matches;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if read_pid_ns(pid).as_ref() != Some(&cell_ns) {
+            continue;
+        }
+        let Ok(raw_cmd) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmd = String::from_utf8_lossy(&raw_cmd).replace('\0', " ");
+        let trimmed = cmd.trim();
+        if (trimmed.contains("droidloom-su") || trimmed.starts_with("droidloom-sud"))
+            && trimmed.contains("--daemon")
+            && let Ok(status) = fs::read_to_string(entry.path().join("status"))
+            && let Some(uid) = parse_status_real_uid(&status)
+        {
+            matches.push(ObservedProc {
+                pid,
+                uid,
+                is_primary: true,
+            });
+        }
+    }
+    matches
+}
+
+fn is_app_process_running(init_pid: u32, package: &str) -> bool {
+    let Some(cell_ns) = read_pid_ns(init_pid) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    let sub_prefix = format!("{package}:");
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if read_pid_ns(pid).as_ref() != Some(&cell_ns) {
+            continue;
+        }
+        let Ok(raw_cmd) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let proc_name = raw_cmd
+            .split(|b| *b == 0)
+            .next()
+            .map(|b| String::from_utf8_lossy(b))
+            .unwrap_or_default();
+        let trimmed = proc_name.trim();
+        if trimmed == package || trimmed.starts_with(&sub_prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_su_allowlist_uids(init_pid: u32) -> HashSet<u32> {
+    let path = PathBuf::from(format!("/proc/{init_pid}/root/dev/.droidloom-su-allow"));
+    match fs::read_to_string(path) {
+        Ok(raw) => raw
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<u32>().ok())
+            .collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
+fn force_stop_package(init_pid: u32, package: &str) {
+    let _ = in_cell(init_pid, &["/system/bin/cmd", "activity", "force-stop", package]);
+    let _ = in_cell(init_pid, &["/system/bin/am", "force-stop", package]);
+}
+
 pub(super) fn inspect_status(
     spec: &CellSpec,
     init_pid: Option<u32>,
@@ -679,11 +874,47 @@ pub(super) fn inspect_status(
         });
     }
 
+    let uid_map = resolve_package_uids(spec, init_pid);
+    let mut su_daemon_running = false;
+    let mut su_daemon_pid = None;
+    let mut su_hook_ready = false;
+
+    if let Some(pid) = init_pid {
+        su_hook_ready = cell_file_exists(pid, "/droidloom/ime/droidloom-su");
+        let su_procs = find_su_daemon_procs(pid);
+        if let Some(daemon) = su_procs.iter().find(|p| p.uid == 0) {
+            su_daemon_running = true;
+            su_daemon_pid = Some(daemon.pid);
+        }
+    }
+
+    let mut su_apps = Vec::with_capacity(policy.su_packages.len());
+    for pkg in &policy.su_packages {
+        let uid = uid_map.get(pkg).copied();
+        let installed = uid.is_some();
+        let running = init_pid.is_some_and(|pid| is_app_process_running(pid, pkg));
+        su_apps.push(SuAppStatus {
+            package: pkg.clone(),
+            uid,
+            installed,
+            running,
+        });
+    }
+
+    if su_daemon_running {
+        let active_grants = su_apps.iter().filter(|a| a.installed).count();
+        active_root_count += active_grants.max(1);
+    }
+
     PrivilegeStatusReport {
         no_su_enforced,
         ro_debuggable,
         active_root_count,
         tools,
+        su_daemon_running,
+        su_daemon_pid,
+        su_hook_ready,
+        su_apps,
     }
 }
 
@@ -901,7 +1132,104 @@ pub(super) fn apply_policy(
         }
     }
 
-    Ok(inspect_status(spec, Some(init_pid), policy))
+    Ok(reconcile_su_apps(spec, init_pid, policy))
+}
+
+fn reconcile_su_apps(
+    spec: &CellSpec,
+    init_pid: u32,
+    policy: &PrivilegePolicy,
+) -> PrivilegeStatusReport {
+    let prev_uids = read_su_allowlist_uids(init_pid);
+    let uid_map = resolve_package_uids(spec, Some(init_pid));
+
+    let mut uid_to_pkgs: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for (pkg, uid) in &uid_map {
+        uid_to_pkgs.entry(*uid).or_default().push(pkg.clone());
+    }
+
+    let mut desired_uids: Vec<(String, u32)> = Vec::new();
+    let mut new_uid_set = HashSet::new();
+    for pkg in &policy.su_packages {
+        if find_android_app_external_dir(spec, pkg).is_some() {
+            let _ = repair_app_external_dirs(spec, pkg);
+        }
+        if let Some(&uid) = uid_map.get(pkg)
+            && uid >= 10000
+        {
+            desired_uids.push((pkg.clone(), uid));
+            new_uid_set.insert(uid);
+        }
+    }
+
+    let mut allow_text = String::new();
+    let mut unique_uids: Vec<u32> = new_uid_set.iter().copied().collect();
+    unique_uids.sort_unstable();
+    for uid in &unique_uids {
+        allow_text.push_str(&format!("{uid}\n"));
+    }
+    let _ = write_cell_dev_policy(init_pid, ".droidloom-su-allow", &allow_text, 0o600, 0);
+
+    let added_pkgs: Vec<String> = desired_uids
+        .iter()
+        .filter(|(_, uid)| !prev_uids.contains(uid))
+        .map(|(pkg, _)| pkg.clone())
+        .collect();
+    let removed_uids: Vec<u32> = prev_uids
+        .iter()
+        .copied()
+        .filter(|uid| !new_uid_set.contains(uid))
+        .collect();
+
+    if unique_uids.is_empty() || !cell_file_exists(init_pid, "/droidloom/ime/droidloom-su") {
+        set_prop(init_pid, "ctl.stop", "droidloom-su-daemon");
+        for proc_info in find_su_daemon_procs(init_pid) {
+            if let Ok(host_pid) = i32::try_from(proc_info.pid) {
+                // SAFETY: `host_pid` belongs to the cell's `droidloom-su --daemon`.
+                unsafe { libc::kill(host_pid, libc::SIGKILL) };
+            }
+        }
+    } else {
+        let already_up = find_su_daemon_procs(init_pid).iter().any(|p| p.uid == 0);
+        if !already_up {
+            set_prop(init_pid, "ctl.start", "droidloom-su-daemon");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let sock_path = PathBuf::from(format!(
+                "/proc/{init_pid}/root/dev/.droidloom-su/xbin/.sud"
+            ));
+            while Instant::now() < deadline {
+                if find_su_daemon_procs(init_pid).iter().any(|p| p.uid == 0) && sock_path.exists()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+        } else if !removed_uids.is_empty() {
+            for proc_info in find_su_daemon_procs(init_pid) {
+                if proc_info.uid == 0
+                    && let Ok(host_pid) = i32::try_from(proc_info.pid)
+                {
+                    // SAFETY: `SIGUSR1` wakes `droidloom-su --daemon` to kill revoked sessions.
+                    unsafe { libc::kill(host_pid, libc::SIGUSR1) };
+                }
+            }
+        }
+    }
+
+    // Force-stop both newly authorized apps (so next launch enters Zygote mount hook cleanly)
+    // and revoked UIDs' apps (so their private mount namespaces are torn down immediately).
+    for pkg in added_pkgs {
+        force_stop_package(init_pid, &pkg);
+    }
+    for uid in removed_uids {
+        if let Some(pkgs) = uid_to_pkgs.get(&uid) {
+            for pkg in pkgs {
+                force_stop_package(init_pid, pkg);
+            }
+        }
+    }
+
+    inspect_status(spec, Some(init_pid), policy)
 }
 
 /// Spawn a non-blocking boot watcher on cell startup that reconciles persisted `/etc/droidloom/privileges.json`
@@ -954,14 +1282,37 @@ mod tests {
             schema: 1,
             shizuku: PrivilegeMode::Root,
             app_manager: PrivilegeMode::Adb,
+            su_packages: vec!["bin.mt.plus".to_owned()],
         };
+        assert!(!policy.grant_app_root("bin.mt.plus"));
+        assert!(policy.grant_app_root("com.omarea.vtools"));
+        assert_eq!(policy.su_packages, vec!["bin.mt.plus", "com.omarea.vtools"]);
         save_policy_to(&path, &policy).unwrap();
         assert_eq!(load_policy_from(&path).unwrap(), policy);
+
+        assert!(policy.revoke_app_root("bin.mt.plus"));
+        assert_eq!(policy.su_packages, vec!["com.omarea.vtools"]);
 
         assert!(policy.revoke_all_root());
         assert_eq!(policy.shizuku, PrivilegeMode::Off);
         assert_eq!(policy.app_manager, PrivilegeMode::Adb);
+        assert!(policy.su_packages.is_empty());
         assert!(!policy.revoke_all_root());
+    }
+
+    #[test]
+    fn parses_package_uid_mappings() {
+        let pkg_list = "moe.shizuku.privileged.api 10115 0 /data/user/0/moe.shizuku.privileged.api\n\
+                        io.github.muntashirakon.AppManager 10116 0 /data/user/0/am\n";
+        let from_file = parse_packages_list(pkg_list);
+        assert_eq!(from_file.get("moe.shizuku.privileged.api"), Some(&10115));
+        assert_eq!(from_file.get("io.github.muntashirakon.AppManager"), Some(&10116));
+
+        let cmd_out = "package:moe.shizuku.privileged.api uid:10115\n\
+                       package:io.github.muntashirakon.AppManager uid:10116\n";
+        let from_cmd = parse_package_uid_list(cmd_out);
+        assert_eq!(from_cmd.get("moe.shizuku.privileged.api"), Some(&10115));
+        assert_eq!(from_cmd.get("io.github.muntashirakon.AppManager"), Some(&10116));
     }
 
     #[test]
@@ -992,6 +1343,7 @@ mod tests {
             schema: 1,
             shizuku: PrivilegeMode::Root,
             app_manager: PrivilegeMode::Adb,
+            su_packages: Vec::new(),
         };
         let cfg = AppManagerServerConfig {
             port: 60001,

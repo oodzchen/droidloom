@@ -346,6 +346,28 @@ def apply_window_theme(widget: QtWidgets.QWidget) -> dict[str, str]:
         QStatusBar::item {{
             border: none;
         }}
+        QTabWidget#flatTabs::pane {{
+            border: none;
+            border-top: 1px solid {t['border_subtle']};
+            background: transparent;
+        }}
+        QTabWidget#flatTabs QTabBar::tab {{
+            padding: 8px 18px;
+            margin-right: 4px;
+            border: none;
+            border-bottom: 2px solid transparent;
+            background: transparent;
+            color: {t['muted_text']};
+            font-weight: 500;
+        }}
+        QTabWidget#flatTabs QTabBar::tab:hover {{
+            color: palette(text);
+        }}
+        QTabWidget#flatTabs QTabBar::tab:selected {{
+            color: palette(text);
+            font-weight: 600;
+            border-bottom: 2px solid {t['accent_bg']};
+        }}
         """
     )
     return t
@@ -1155,3 +1177,94 @@ def show_message(parent: QtWidgets.QWidget, title: str, text: str, is_error: boo
         QtWidgets.QMessageBox.critical(parent, title, text)
     else:
         QtWidgets.QMessageBox.information(parent, title, text)
+
+
+class ToggleSwitch(QtWidgets.QAbstractButton):
+    """Palette-aware iOS/Material-style sliding pill toggle switch."""
+
+    def __init__(
+        self,
+        checked: bool = False,
+        tone: str = "accent",
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tone = tone
+        self._thumb_pos = 1.0 if checked else 0.0
+        self._anim = QtCore.QVariantAnimation(self)
+        self._anim.setDuration(140)
+        self._anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_value)
+
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(38, 22)
+        self.toggled.connect(self._animate_to_state)
+
+    def sizeHint(self) -> QtCore.QSize:
+        return QtCore.QSize(38, 22)
+
+    def _on_anim_value(self, value: Any) -> None:
+        self._thumb_pos = float(value)
+        self.update()
+
+    def _animate_to_state(self, checked: bool) -> None:
+        self._anim.stop()
+        target = 1.0 if checked else 0.0
+        if self.isVisible():
+            self._anim.setStartValue(self._thumb_pos)
+            self._anim.setEndValue(target)
+            self._anim.start()
+        else:
+            self._thumb_pos = target
+            self.update()
+
+    def set_checked_silent(self, checked: bool) -> None:
+        """Update checked state without emitting toggled/clicked or running animation."""
+        self._anim.stop()
+        was_blocked = self.blockSignals(True)
+        try:
+            self.setChecked(checked)
+        finally:
+            self.blockSignals(was_blocked)
+        self._thumb_pos = 1.0 if checked else 0.0
+        self.update()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        t = compute_theme_tokens(self.palette())
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.45)
+
+        w, h = float(self.width()), float(self.height())
+        track_rect = QtCore.QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        radius = (h - 2.0) / 2.0
+
+        if self.isChecked():
+            fill_hex = t["ok_accent"] if self._tone == "ok" else t["accent_bg"]
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.setBrush(QtGui.QColor(fill_hex))
+            p.drawRoundedRect(track_rect, radius, radius)
+        else:
+            track_col = (
+                QtGui.QColor(255, 255, 255, 28)
+                if t["is_dark"] == "1"
+                else QtGui.QColor(15, 23, 42, 24)
+            )
+            border_col = (
+                QtGui.QColor(255, 255, 255, 52)
+                if t["is_dark"] == "1"
+                else QtGui.QColor(15, 23, 42, 56)
+            )
+            p.setPen(QtGui.QPen(border_col, 1.0))
+            p.setBrush(track_col)
+            p.drawRoundedRect(track_rect, radius, radius)
+
+        thumb_d = 16.0
+        x = 3.0 + self._thumb_pos * (w - thumb_d - 6.0)
+        y = (h - thumb_d) / 2.0
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor("#ffffff"))
+        p.drawEllipse(QtCore.QRectF(x, y, thumb_d, thumb_d))

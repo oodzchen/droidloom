@@ -127,7 +127,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.page_diagnostics,
         ]
         for p in self._pages:
-            self.stack.addWidget(wrap_scroll_page(p))
+            if getattr(p, "FULL_HEIGHT_PAGE", False):
+                self.stack.addWidget(p)
+            else:
+                self.stack.addWidget(wrap_scroll_page(p))
         cp_lay.addWidget(self.stack, 1)
 
         splitter = make_splitter(QtCore.Qt.Orientation.Horizontal)

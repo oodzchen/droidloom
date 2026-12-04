@@ -5,6 +5,58 @@
  * made permissive. Production confinement belongs to the host sandbox.
  */
 
+#ifdef DROIDLOOM_BIONIC_STANDALONE
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdarg.h>
+
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+typedef int pid_t;
+typedef unsigned int mode_t;
+typedef long ssize_t;
+typedef unsigned short security_class_t;
+
+extern int *__errno(void);
+#define errno (*__errno())
+
+extern long syscall(long number, ...);
+extern char *getenv(const char *name);
+extern int strcmp(const char *s1, const char *s2);
+extern int strncmp(const char *s1, const char *s2, size_t n);
+extern size_t strlen(const char *s);
+extern char *strdup(const char *s);
+extern void *memmove(void *dest, const void *src, size_t n);
+extern int memcmp(const void *s1, const void *s2, size_t n);
+
+#define AT_FDCWD (-100)
+#define O_RDONLY 0
+#define O_CREAT 0100
+#define O_CLOEXEC 02000000
+#define O_TMPFILE (0x400000 | 0x4000)
+#define ENOENT 2
+
+#define MS_RDONLY 1UL
+#define MS_NOSUID 2UL
+#define MS_NODEV 4UL
+#define MS_REMOUNT 32UL
+#define MS_BIND 4096UL
+#define MS_PRIVATE (1UL << 18)
+
+#if defined(__aarch64__)
+#define __NR_mount 40
+#define __NR_openat 56
+#define __NR_close 57
+#define __NR_read 63
+#define __NR_readlinkat 78
+#define __NR_setresgid 149
+#define __NR_geteuid 175
+#else
+#error "Standalone bionic build only supports aarch64"
+#endif
+
+#else
 #include <selinux/android.h>
 #include <selinux/selinux.h>
 
@@ -14,9 +66,11 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 static const char kProcessContext[] = "u:r:droidloom_unconfined:s0";
 static const char kServiceContext[] = "u:r:droidloom_service:s0";
@@ -116,6 +170,100 @@ ssize_t readlink(const char *path, char *buffer, size_t buffer_size) {
   return result - (ssize_t)prefix_length;
 }
 #endif
+
+static const char kSuAllowlistPath[] = "/dev/.droidloom-su-allow";
+static const char kSuStagingXbin[] = "/dev/.droidloom-su/xbin";
+static const char kSystemXbin[] = "/system/xbin";
+
+static bool uid_in_su_allowlist(uid_t target_uid) {
+  int fd = (int)syscall(__NR_openat, AT_FDCWD, kSuAllowlistPath,
+                        O_RDONLY | O_CLOEXEC, 0);
+  if (fd < 0) {
+    return false;
+  }
+
+  char buf[4096];
+  ssize_t n = syscall(__NR_read, fd, buf, sizeof(buf) - 1);
+  (void)syscall(__NR_close, fd);
+  if (n <= 0) {
+    return false;
+  }
+  buf[n] = '\0';
+
+  const char *p = buf;
+  while (*p != '\0') {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+      ++p;
+    }
+    if (*p == '\0') {
+      break;
+    }
+    uid_t val = 0;
+    bool any_digit = false;
+    bool overflow = false;
+    while (*p >= '0' && *p <= '9') {
+      any_digit = true;
+      uid_t digit = (uid_t)(*p - '0');
+      if (val > (0xFFFFFFFFU - digit) / 10U) {
+        overflow = true;
+      } else {
+        val = val * 10U + digit;
+      }
+      ++p;
+    }
+    if (any_digit && !overflow &&
+        (*p == '\0' || *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
+      if (val == target_uid) {
+        return true;
+      }
+    } else {
+      while (*p != '\0' && *p != '\n' && *p != '\r') {
+        ++p;
+      }
+    }
+  }
+  return false;
+}
+
+static void maybe_mount_stealth_su(gid_t rgid, gid_t egid, gid_t sgid) {
+  if (rgid < 10000 || rgid != egid || rgid != sgid) {
+    return;
+  }
+  if ((uid_t)syscall(__NR_geteuid) != 0) {
+    return;
+  }
+  if (!uid_in_su_allowlist((uid_t)rgid)) {
+    return;
+  }
+
+  char self_ns[128];
+  char init_ns[128];
+  ssize_t self_len = syscall(__NR_readlinkat, AT_FDCWD, "/proc/self/ns/mnt",
+                             self_ns, sizeof(self_ns));
+  ssize_t init_len = syscall(__NR_readlinkat, AT_FDCWD, "/proc/1/ns/mnt",
+                             init_ns, sizeof(init_ns));
+  if (self_len <= 0 || init_len <= 0 ||
+      (self_len == init_len && memcmp(self_ns, init_ns, (size_t)self_len) == 0)) {
+    return;
+  }
+
+  // Isolate /system/xbin inside this child app's private mount namespace before
+  // zygote installs the seccomp filter or drops privileges via setresuid.
+  (void)syscall(__NR_mount, NULL, kSystemXbin, NULL, MS_PRIVATE, NULL);
+  if (syscall(__NR_mount, kSuStagingXbin, kSystemXbin, NULL, MS_BIND, NULL) == 0) {
+    // Directory mode 0755 root:root prevents unprivileged writes while omitting
+    // MS_RDONLY lets authorized apps connect() to the AF_UNIX .sud socket inside.
+    (void)syscall(__NR_mount, NULL, kSystemXbin, NULL,
+                  MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV, NULL);
+  }
+}
+
+int setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
+  int saved_errno = errno;
+  maybe_mount_stealth_su(rgid, egid, sgid);
+  errno = saved_errno;
+  return (int)syscall(__NR_setresgid, rgid, egid, sgid);
+}
 
 static int copy_context(char **destination, const char *context,
                         bool return_length) {

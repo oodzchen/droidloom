@@ -206,6 +206,16 @@ enum PrivilegeCommand {
     },
     /// Immediately revoke all stealth Root grants (`off` + kill UID 0 servers).
     RevokeAll,
+    /// Grant per-app mount-namespace stealth `su` (Root) to an arbitrary package.
+    GrantApp {
+        /// Android package name.
+        package: String,
+    },
+    /// Revoke per-app stealth `su` (Root) from a package.
+    RevokeApp {
+        /// Android package name.
+        package: String,
+    },
     /// Create missing `cache/` and `files/` dirs in an app's external storage on host btrfs.
     RepairStorage {
         /// Android package name.
@@ -395,6 +405,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     mode: mode.into(),
                 },
                 PrivilegeCommand::RevokeAll => ControlRequest::RevokeAllRoot,
+                PrivilegeCommand::GrantApp { package } => ControlRequest::SetAppRoot {
+                    package,
+                    enabled: true,
+                },
+                PrivilegeCommand::RevokeApp { package } => ControlRequest::SetAppRoot {
+                    package,
+                    enabled: false,
+                },
                 PrivilegeCommand::RepairStorage { package } => {
                     ControlRequest::RepairAppExternalDirs { package }
                 }
@@ -510,10 +528,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(priv_report) = &response.privileges {
             println!(
-                "no_su_enforced={} ro_debuggable={} active_root_count={}",
+                "no_su_enforced={} ro_debuggable={} active_root_count={} su_daemon={} su_hook_ready={}",
                 priv_report.no_su_enforced,
                 priv_report.ro_debuggable,
-                priv_report.active_root_count
+                priv_report.active_root_count,
+                priv_report.su_daemon_running,
+                priv_report.su_hook_ready
             );
             for tool in &priv_report.tools {
                 println!(
@@ -527,6 +547,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     tool.running_pid
                         .map_or_else(|| "-".to_owned(), |p| p.to_string()),
                     tool.init_state
+                );
+            }
+            for app in &priv_report.su_apps {
+                println!(
+                    "  su-app\t{}\tuid={}\tinstalled={}\trunning={}",
+                    app.package,
+                    app.uid
+                        .map_or_else(|| "-".to_owned(), |u| u.to_string()),
+                    app.installed,
+                    app.running
                 );
             }
         }

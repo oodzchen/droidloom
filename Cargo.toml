@@ -2,6 +2,7 @@
 members = [
     "android/framework/droidloom-window-policy",
     "android/runtime/droidloom-classpath-wrapper",
+    "android/runtime/droidloom-su",
     "android/power/droidloom-power",
     "android/haptics/droidloom-haptics",
     "android/camera/droidloom-camera",

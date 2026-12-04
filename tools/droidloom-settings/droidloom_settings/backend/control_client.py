@@ -280,6 +280,16 @@ class ControlClient:
             raise ControlError(resp.message)
         return resp
 
+    def set_app_root(self, package: str, enabled: bool) -> ControlResponse:
+        timeout = 310.0 if enabled else 30.0
+        resp = self.request(
+            {"command": "set_app_root", "package": package, "enabled": bool(enabled)},
+            timeout=timeout,
+        )
+        if not resp.ok:
+            raise ControlError(resp.message)
+        return resp
+
     def repair_app_external_dirs(self, package: str) -> ControlResponse:
         resp = self.request(
             {"command": "repair_app_external_dirs", "package": package}, timeout=15.0

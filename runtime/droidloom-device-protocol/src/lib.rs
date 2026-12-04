@@ -66,6 +66,7 @@ const CREDENTIAL_WRONG: u32 = 50;
 const CREDENTIAL_CANCELLED: u32 = 51;
 const CREDENTIAL_CLOSE: u32 = 52;
 const CREDENTIAL_OPENED: u32 = 53;
+const CREDENTIAL_UNAVAILABLE: u32 = 54;
 const LOCATION_START: u32 = 64;
 const LOCATION_STOP: u32 = 65;
 const LOCATION_STATE: u32 = 66;
@@ -336,6 +337,9 @@ pub enum Message {
         /// The user proved themself.
         accepted: bool,
     },
+    /// The compositor has no credential verification global; fall back to
+    /// host desktop authentication.
+    CredentialUnavailable,
     /// Android wants positions until [`Message::LocationStop`].
     LocationStart,
     /// Android no longer wants positions.
@@ -746,6 +750,7 @@ impl Message {
                 writer.u8(u8::from(*accepted));
                 writer
             }
+            Message::CredentialUnavailable => Writer::new(CREDENTIAL_UNAVAILABLE),
             Message::LocationStart => Writer::new(LOCATION_START),
             Message::LocationStop => Writer::new(LOCATION_STOP),
             Message::LocationState {
@@ -905,6 +910,7 @@ impl Message {
             CREDENTIAL_CLOSE => Message::CredentialClose {
                 accepted: reader.u8()? != 0,
             },
+            CREDENTIAL_UNAVAILABLE => Message::CredentialUnavailable,
             LOCATION_START => Message::LocationStart,
             LOCATION_STOP => Message::LocationStop,
             LOCATION_STATE => Message::LocationState {
@@ -1000,6 +1006,7 @@ mod tests {
             Message::CredentialCancelled,
             Message::CredentialOpened,
             Message::CredentialClose { accepted: true },
+            Message::CredentialUnavailable,
             Message::LocationStart,
             Message::LocationStop,
             Message::LocationFix(Fix {

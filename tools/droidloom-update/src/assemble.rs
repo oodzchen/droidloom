@@ -594,6 +594,10 @@ pub fn assemble_artifacts(
             &payload.join("usr/lib/systemd").join(name),
         )?;
     }
+    copy(
+        &repo.join("packaging/arch/org.droidloom.credential.policy"),
+        &payload.join("usr/share/polkit-1/actions/org.droidloom.credential.policy"),
+    )?;
     Ok(())
 }
 

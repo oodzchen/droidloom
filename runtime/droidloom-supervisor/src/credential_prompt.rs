@@ -10,13 +10,14 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use async_io::Async;
 use droidloom_denial_ipc::{IpcError, SeqPacket};
@@ -66,20 +67,38 @@ async fn run(spec: &CellSpec, stop: &Async<OwnedFd>) {
     }
 }
 
-/// A prompt the broker shows.
+/// A prompt shown to the user on the host.
 struct Prompt {
-    broker: Arc<SeqPacket>,
+    broker: Option<Arc<SeqPacket>>,
+    cancel_fd: OwnedFd,
     ended: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
 
 impl Prompt {
-    /// Android ended it: the broker closes the sheet, and nothing answers.
+    /// Android ended it: close any active sheet or Polkit call and never answer.
     fn end(&self) {
         self.ended.store(true, Ordering::Release);
-        // SAFETY: a live socket descriptor owned by the broker handle.
-        unsafe { libc::shutdown(self.broker.as_fd().as_raw_fd(), libc::SHUT_RDWR) };
+        if let Some(broker) = &self.broker {
+            // SAFETY: a live socket descriptor owned by the broker handle.
+            unsafe { libc::shutdown(broker.as_fd().as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        let value = 1_u64;
+        // SAFETY: `cancel_fd` is a valid eventfd owned by `self` and `value` is 8 bytes.
+        unsafe { libc::write(self.cancel_fd.as_raw_fd(), (&raw const value).cast(), 8) };
     }
+}
+
+fn new_cancel_fd() -> Result<(OwnedFd, OwnedFd), String> {
+    // SAFETY: `eventfd` takes scalar flags and returns a fresh descriptor.
+    let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if raw < 0 {
+        return Err(format!("credential cancel eventfd: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: `raw` is a newly created valid file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let clone = fd.try_clone().map_err(|error| error.to_string())?;
+    Ok((fd, clone))
 }
 
 /// Follows one `system_server`'s prompts until it goes (Err) or the watch
@@ -189,55 +208,145 @@ struct Ask {
 }
 
 impl Ask {
-    /// Asks the user's broker to show the sheet; the prompt's thread then
-    /// checks what the user types.
+    /// Asks the host user to confirm their identity, trying Denial's compositor
+    /// sheet first, then Polkit on desktop compositors, and finally a desktop
+    /// password dialog verified with PAM.
     fn show(self, spec: &CellSpec, init: u32, id: u64) -> Result<Prompt, String> {
         let account = Account::of(spec.host_uid).ok_or("the cell owner has no host account")?;
-        let broker = Arc::new(broker(spec.host_uid)?);
-        let pin = pin::Native::load(&account.home, spec.host_uid);
-        let message = Message::CredentialAsk {
-            app: self.app,
-            title: self.title,
-            description: self.description,
-            pin: pin.is_some(),
-            fingerprint: self.fingerprint,
+        let broker = match broker(spec.host_uid) {
+            Ok(sock) => Some(Arc::new(sock)),
+            Err(error) => {
+                eprintln!("credential prompt {id}: {error}; falling back to Polkit");
+                None
+            }
         };
-        broker
-            .send_record(&message.encode(), &[])
-            .map_err(|error| format!("the device broker did not take the prompt: {error}"))?;
+        let pin = pin::Native::load(&account.home, spec.host_uid);
+        let (cancel_fd, cancel_rx) = new_cancel_fd()?;
         let ended = Arc::new(AtomicBool::new(false));
+        let host_uid = spec.host_uid;
         let thread = std::thread::Builder::new()
             .name("credential-prompt".into())
             .spawn({
-                let (broker, ended) = (Arc::clone(&broker), Arc::clone(&ended));
+                let (broker, ended) = (broker.clone(), Arc::clone(&ended));
                 move || {
-                    let opened = || {
-                        if let Err(error) = chosen(init, id) {
-                            eprintln!("credential prompt {id}: fingerprint not stopped: {error}");
-                        }
-                    };
-                    let confirmed = check(&broker, &account, pin.as_ref(), &opened);
-                    if ended.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let answered = answer(init, id, confirmed);
-                    if let Err(error) = &answered {
-                        eprintln!("credential prompt {id} not answered: {error}");
-                    }
-                    if confirmed {
-                        let close = Message::CredentialClose {
-                            accepted: answered.is_ok(),
-                        };
-                        let _ = broker.send_record(&close.encode(), &[]);
-                    }
+                    self.run_prompt(
+                        init,
+                        id,
+                        host_uid,
+                        broker.as_deref(),
+                        &account,
+                        pin.as_ref(),
+                        &ended,
+                        cancel_rx,
+                    );
                 }
             })
             .map_err(|error| error.to_string())?;
         Ok(Prompt {
             broker,
+            cancel_fd,
             ended,
             thread,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prompt(
+        self,
+        init: u32,
+        id: u64,
+        host_uid: u32,
+        broker: Option<&SeqPacket>,
+        account: &Account,
+        pin: Option<&pin::Native>,
+        ended: &AtomicBool,
+        cancel_rx: OwnedFd,
+    ) {
+        let opened = || {
+            if let Err(error) = chosen(init, id) {
+                eprintln!("credential prompt {id}: fingerprint not stopped: {error}");
+            }
+        };
+
+        let mut confirmed = false;
+        let mut used_broker_sheet = false;
+        let mut try_polkit = broker.is_none();
+
+        if let Some(broker) = broker {
+            let ask = Message::CredentialAsk {
+                app: self.app.clone(),
+                title: self.title.clone(),
+                description: self.description.clone(),
+                pin: pin.is_some(),
+                fingerprint: self.fingerprint,
+            };
+            match broker.send_record(&ask.encode(), &[]) {
+                Ok(()) => match check(broker, account, pin, &opened) {
+                    BrokerOutcome::Matched => {
+                        confirmed = true;
+                        used_broker_sheet = true;
+                    }
+                    BrokerOutcome::Cancelled => {}
+                    BrokerOutcome::Unavailable => try_polkit = true,
+                },
+                Err(error) => {
+                    eprintln!("credential prompt {id}: broker unavailable ({error})");
+                    try_polkit = true;
+                }
+            }
+        }
+
+        if try_polkit && !ended.load(Ordering::Acquire) {
+            let broker_pid = broker
+                .and_then(|sock| sock.peer_credentials().ok())
+                .map(|peer| peer.pid);
+            match polkit::authenticate(host_uid, broker_pid, id, &self, cancel_rx) {
+                polkit::PolkitOutcome::Authorized => confirmed = true,
+                polkit::PolkitOutcome::Cancelled => {}
+                polkit::PolkitOutcome::Unavailable(reason) => {
+                    eprintln!(
+                        "credential prompt {id}: polkit unavailable ({reason}); trying desktop dialog"
+                    );
+                    if let Some(broker) = broker
+                        && !ended.load(Ordering::Acquire)
+                    {
+                        let fallback = Message::CredentialAsk {
+                            app: self.app,
+                            title: self.title,
+                            description: self.description,
+                            pin: false,
+                            fingerprint: self.fingerprint,
+                        };
+                        if broker.send_record(&fallback.encode(), &[]).is_ok()
+                            && matches!(
+                                check(broker, account, None, &opened),
+                                BrokerOutcome::Matched
+                            )
+                        {
+                            confirmed = true;
+                            used_broker_sheet = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ended.load(Ordering::Acquire) {
+            return;
+        }
+        let answered = answer(init, id, confirmed);
+        if let Err(error) = &answered {
+            eprintln!("credential prompt {id} not answered: {error}");
+        }
+        if confirmed
+            && used_broker_sheet
+            && let Some(broker) = broker
+        {
+            let close = Message::CredentialClose {
+                accepted: answered.is_ok(),
+            };
+            let _ = broker.send_record(&close.encode(), &[]);
+        }
     }
 }
 
@@ -259,34 +368,43 @@ fn broker(uid: u32) -> Result<SeqPacket, String> {
     }
 }
 
-/// Checks each credential the user types until one proves them (true) or the
-/// sheet closes (false). A wrong one asks again. `opened` runs when the user
-/// turns from the fingerprint to the sheet.
+#[derive(Debug, PartialEq, Eq)]
+enum BrokerOutcome {
+    Matched,
+    Cancelled,
+    Unavailable,
+}
+
+/// Checks each credential the user types until one proves them (`Matched`),
+/// the sheet closes (`Cancelled`), or the broker lacks a UI (`Unavailable`).
+/// A wrong one asks again. `opened` runs when the user turns from the
+/// fingerprint to the sheet.
 fn check(
     broker: &SeqPacket,
     account: &Account,
     pin: Option<&pin::Native>,
     opened: &dyn Fn(),
-) -> bool {
+) -> BrokerOutcome {
     let mut bytes = vec![0; MAX_RECORD];
-    let confirmed = loop {
+    let outcome = loop {
         let record = match broker.receive_record_into(&mut bytes) {
             Ok(record) => record,
             Err(IpcError::Io(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break false,
+            Err(_) => break BrokerOutcome::Cancelled,
         };
         let message = Message::decode(record.bytes);
         wipe(&mut bytes);
         let (is_pin, mut secret) = match message {
             Ok(Message::CredentialSecret { pin, secret }) => (pin, secret),
-            Ok(Message::CredentialCancelled) => break false,
+            Ok(Message::CredentialCancelled) => break BrokerOutcome::Cancelled,
+            Ok(Message::CredentialUnavailable) => break BrokerOutcome::Unavailable,
             Ok(Message::CredentialOpened) => {
                 opened();
                 continue;
             }
             _ => {
                 eprintln!("credential prompt: the device broker sent another record");
-                break false;
+                break BrokerOutcome::Cancelled;
             }
         };
         let checked = match (is_pin, pin) {
@@ -296,7 +414,7 @@ fn check(
         };
         wipe(&mut secret);
         let retry_ms = match checked {
-            Checked::Matched => break true,
+            Checked::Matched => break BrokerOutcome::Matched,
             Checked::Wrong(retry_ms) => retry_ms,
             Checked::Unavailable(error) => {
                 eprintln!("credential prompt: {error}");
@@ -305,11 +423,304 @@ fn check(
         };
         let wrong = Message::CredentialWrong { retry_ms };
         if broker.send_record(&wrong.encode(), &[]).is_err() {
-            break false;
+            break BrokerOutcome::Cancelled;
         }
     };
     wipe(&mut bytes);
-    confirmed
+    outcome
+}
+
+/// Native Polkit authentication on desktop Wayland/X11 sessions without
+/// Denial's Wayland protocol (`polkit-kde-authentication-agent-1`, GNOME Shell, etc.).
+mod polkit {
+    use super::{Ask, Async, Duration, MetadataExt, OwnedFd, fs, future};
+    use async_io::Timer;
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedObjectPath, Value};
+    use zbus::{Connection, Proxy};
+
+    const LOGIN1: &str = "org.freedesktop.login1";
+    const POLKIT: &str = "org.freedesktop.PolicyKit1";
+    const POLKIT_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
+    const POLKIT_IFACE: &str = "org.freedesktop.PolicyKit1.Authority";
+    const ACTION_ID: &str = "org.droidloom.verify-credential";
+    const ALLOW_USER_INTERACTION: u32 = 1;
+    const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+    const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+    const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
+    const MAX_MESSAGE_BYTES: usize = 256;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum PolkitOutcome {
+        Authorized,
+        Cancelled,
+        Unavailable(String),
+    }
+
+    pub(super) fn parse_proc_stat_start_time(stat: &str) -> Option<u64> {
+        let after_comm = stat.rsplit_once(')')?.1;
+        after_comm.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    fn process_start_time(pid: u32) -> Option<u64> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_proc_stat_start_time(&stat)
+    }
+
+    fn session_scope_pid(host_uid: u32, scope: &str) -> Option<u32> {
+        if scope.is_empty() || scope.contains('/') || scope.contains("..") {
+            return None;
+        }
+        let procs = fs::read_to_string(format!(
+            "/sys/fs/cgroup/user.slice/user-{host_uid}.slice/{scope}/cgroup.procs"
+        ))
+        .ok()?;
+        for line in procs.lines() {
+            let Ok(pid) = line.trim().parse::<u32>() else {
+                continue;
+            };
+            if fs::symlink_metadata(format!("/proc/{pid}"))
+                .is_ok_and(|meta| meta.uid() == host_uid)
+            {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    pub(super) fn format_polkit_message(app: &str, title: &str, description: &str) -> String {
+        let clean = |text: &str| -> String {
+            text.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut parts: Vec<String> = Vec::new();
+        for raw in [app, title, description] {
+            let part = clean(raw);
+            if !part.is_empty() && !parts.iter().any(|existing| existing == &part) {
+                parts.push(part);
+            }
+        }
+        let mut combined = match parts.as_slice() {
+            [] => String::new(),
+            [only] => only.clone(),
+            [first, second] => format!("{first}: {second}"),
+            [first, second, third, ..] => format!("{first}: {second} — {third}"),
+        };
+        if combined.len() > MAX_MESSAGE_BYTES {
+            let mut end = MAX_MESSAGE_BYTES;
+            while !combined.is_char_boundary(end) {
+                end -= 1;
+            }
+            combined.truncate(end);
+        }
+        combined
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // Matches zbus::Result directly.
+    pub(super) fn classify_polkit_result(
+        result: Result<(bool, bool, HashMap<String, String>), zbus::Error>,
+    ) -> PolkitOutcome {
+        match result {
+            Ok((true, _, _)) => PolkitOutcome::Authorized,
+            Ok((false, _, details))
+                if details.get("polkit.dismissed").map(String::as_str) == Some("true") =>
+            {
+                PolkitOutcome::Cancelled
+            }
+            Ok((false, true, _)) => {
+                PolkitOutcome::Unavailable("no polkit authentication agent registered".into())
+            }
+            Ok((false, false, _)) => {
+                PolkitOutcome::Unavailable("polkit authorization denied without dismissal".into())
+            }
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.PolicyKit1.Error.Cancelled" =>
+            {
+                PolkitOutcome::Cancelled
+            }
+            Err(error) => PolkitOutcome::Unavailable(error.to_string()),
+        }
+    }
+
+    pub(super) fn authenticate(
+        host_uid: u32,
+        broker_pid: Option<u32>,
+        prompt_id: u64,
+        ask: &Ask,
+        cancel_fd: OwnedFd,
+    ) -> PolkitOutcome {
+        let Ok(cancel) = Async::new(cancel_fd) else {
+            return PolkitOutcome::Unavailable("cancel watcher failed".into());
+        };
+        future::block_on(authenticate_async(
+            host_uid,
+            broker_pid,
+            prompt_id,
+            ask,
+            &cancel,
+        ))
+    }
+
+    async fn authenticate_async(
+        host_uid: u32,
+        broker_pid: Option<u32>,
+        prompt_id: u64,
+        ask: &Ask,
+        cancel: &Async<OwnedFd>,
+    ) -> PolkitOutcome {
+        let Ok(user_id) = i32::try_from(host_uid) else {
+            return PolkitOutcome::Unavailable("host UID out of polkit subject range".into());
+        };
+        let connection = match zbus::connection::Builder::system() {
+            Ok(builder) => match future::or(
+                async { Some(builder.method_timeout(AUTH_TIMEOUT).build().await) },
+                async {
+                    let _ = cancel.readable().await;
+                    None
+                },
+            )
+            .await
+            {
+                Some(Ok(conn)) => conn,
+                Some(Err(error)) => return PolkitOutcome::Unavailable(error.to_string()),
+                None => return PolkitOutcome::Cancelled,
+            },
+            Err(error) => return PolkitOutcome::Unavailable(error.to_string()),
+        };
+
+        let session_pid = match lookup_graphical_session_pid(&connection, host_uid, cancel).await {
+            Ok(Some(pid)) => Some(pid),
+            Ok(None) => return PolkitOutcome::Cancelled,
+            Err(_) => None,
+        };
+        let Some((process_id, start_time)) = [session_pid, broker_pid]
+            .into_iter()
+            .flatten()
+            .find_map(|pid| process_start_time(pid).map(|start| (pid, start)))
+        else {
+            return PolkitOutcome::Unavailable(
+                "no host user process available for polkit subject".into(),
+            );
+        };
+
+        let authority = match Proxy::new(&connection, POLKIT, POLKIT_PATH, POLKIT_IFACE).await {
+            Ok(proxy) => proxy,
+            Err(error) => return PolkitOutcome::Unavailable(error.to_string()),
+        };
+
+        let message = format_polkit_message(&ask.app, &ask.title, &ask.description);
+        let mut details: HashMap<&str, &str> = HashMap::new();
+        if !message.is_empty() {
+            details.insert("polkit.message", &message);
+        }
+        let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
+        subject_details.insert("pid", Value::from(process_id));
+        subject_details.insert("start-time", Value::from(start_time));
+        subject_details.insert("uid", Value::from(user_id));
+        let subject = ("unix-process", subject_details);
+        let cancellation_id = format!("droidloom-credential-{}-{prompt_id}", std::process::id());
+
+        let outcome = future::or(
+            async {
+                let reply: Result<(bool, bool, HashMap<String, String>), zbus::Error> = authority
+                    .call(
+                        "CheckAuthorization",
+                        &(
+                            subject,
+                            ACTION_ID,
+                            details,
+                            ALLOW_USER_INTERACTION,
+                            cancellation_id.as_str(),
+                        ),
+                    )
+                    .await;
+                Some(classify_polkit_result(reply))
+            },
+            async {
+                let _ = cancel.readable().await;
+                None
+            },
+        )
+        .await;
+
+        if let Some(outcome) = outcome {
+            return outcome;
+        }
+
+        future::or(
+            async {
+                let _: Result<(), zbus::Error> = authority
+                    .call("CancelCheckAuthorization", &(cancellation_id.as_str(),))
+                    .await;
+            },
+            async {
+                Timer::after(CANCEL_TIMEOUT).await;
+            },
+        )
+        .await;
+        PolkitOutcome::Cancelled
+    }
+
+    async fn lookup_graphical_session_pid(
+        connection: &Connection,
+        host_uid: u32,
+        cancel: &Async<OwnedFd>,
+    ) -> Result<Option<u32>, String> {
+        let lookup = async {
+            let manager = Proxy::new(
+                connection,
+                LOGIN1,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let user_path: OwnedObjectPath = manager
+                .call("GetUser", &(host_uid,))
+                .await
+                .map_err(|error| error.to_string())?;
+            let user = Proxy::new(connection, LOGIN1, user_path, "org.freedesktop.login1.User")
+                .await
+                .map_err(|error| error.to_string())?;
+            let (id, session_path): (String, OwnedObjectPath) = user
+                .get_property("Display")
+                .await
+                .map_err(|error| error.to_string())?;
+            if id.is_empty() {
+                return Err("the user has no graphical session".into());
+            }
+            let session = Proxy::new(
+                connection,
+                LOGIN1,
+                session_path,
+                "org.freedesktop.login1.Session",
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let scope: String = session
+                .get_property("Scope")
+                .await
+                .map_err(|error| error.to_string())?;
+            let pid = session_scope_pid(host_uid, &scope)
+                .ok_or_else(|| format!("no user process found in {scope}"))?;
+            Ok(Some(pid))
+        };
+        future::or(
+            future::or(lookup, async {
+                Timer::after(SETUP_TIMEOUT).await;
+                Err("logind session lookup timed out".into())
+            }),
+            async {
+                let _ = cancel.readable().await;
+                Ok(None)
+            },
+        )
+        .await
+    }
 }
 
 enum Checked {
@@ -751,6 +1162,75 @@ mod tests {
         assert!(
             pin::Native::load_record(home.path(), uid.wrapping_add(1)).is_none(),
             "another user's record"
+        );
+    }
+
+    #[test]
+    fn polkit_message_deduplicates_and_strips_controls() {
+        assert_eq!(
+            polkit::format_polkit_message("Play Store\n", "Confirm\tit's you", "Install APK"),
+            "Play Store: Confirm it's you — Install APK"
+        );
+        assert_eq!(
+            polkit::format_polkit_message("Play Store", "Play Store", ""),
+            "Play Store"
+        );
+        assert_eq!(polkit::format_polkit_message("", "\n\t", ""), "");
+        let long = "a".repeat(300);
+        let truncated = polkit::format_polkit_message(&long, "", "");
+        assert_eq!(truncated.len(), 256);
+    }
+
+    #[test]
+    fn polkit_result_classification_handles_dismissal_and_missing_agent() {
+        assert_eq!(
+            polkit::classify_polkit_result(Ok((true, false, HashMap::new()))),
+            polkit::PolkitOutcome::Authorized
+        );
+        let dismissed = HashMap::from([("polkit.dismissed".into(), "true".into())]);
+        assert_eq!(
+            polkit::classify_polkit_result(Ok((false, false, dismissed))),
+            polkit::PolkitOutcome::Cancelled
+        );
+        assert!(matches!(
+            polkit::classify_polkit_result(Ok((false, true, HashMap::new()))),
+            polkit::PolkitOutcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            polkit::classify_polkit_result(Ok((false, false, HashMap::new()))),
+            polkit::PolkitOutcome::Unavailable(_)
+        ));
+        assert_eq!(
+            polkit::classify_polkit_result(Err(zbus::Error::MethodError(
+                "org.freedesktop.PolicyKit1.Error.Cancelled".try_into().unwrap(),
+                None,
+                zbus::Message::method_call("/", "M").unwrap().build(&()).unwrap(),
+            ))),
+            polkit::PolkitOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn proc_stat_start_time_handles_spaces_and_parens_in_comm() {
+        let sample = "123 (foo (bar) baz) S 1 123 123 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 11 0 2408537 506998784";
+        assert_eq!(polkit::parse_proc_stat_start_time(sample), Some(2_408_537));
+        let self_stat = fs::read_to_string("/proc/self/stat").unwrap();
+        assert!(polkit::parse_proc_stat_start_time(&self_stat).is_some());
+    }
+
+    #[test]
+    fn check_reports_unavailable_when_broker_lacks_sheet() {
+        let (left, right) = SeqPacket::pair().unwrap();
+        right
+            .send_record(&Message::CredentialUnavailable.encode(), &[])
+            .unwrap();
+        let account = Account {
+            name: CString::new("nobody").unwrap(),
+            home: PathBuf::from("/tmp"),
+        };
+        assert_eq!(
+            check(&left, &account, None, &|| {}),
+            BrokerOutcome::Unavailable
         );
     }
 }

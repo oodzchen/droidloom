@@ -501,8 +501,10 @@ pub fn prepare_fedora_stage(
 
     let fw_zones = stage_runtime.join("usr/lib/firewalld/zones");
     let fw_policies = stage_runtime.join("usr/lib/firewalld/policies");
+    let polkit_actions = stage_runtime.join("usr/share/polkit-1/actions");
     fs::create_dir_all(&fw_zones)?;
     fs::create_dir_all(&fw_policies)?;
+    fs::create_dir_all(&polkit_actions)?;
     fs::copy(
         repo.join("packaging/fedora/firewalld/zones/droidloom.xml"),
         fw_zones.join("droidloom.xml"),
@@ -510,6 +512,10 @@ pub fn prepare_fedora_stage(
     fs::copy(
         repo.join("packaging/fedora/firewalld/policies/droidloom-egress.xml"),
         fw_policies.join("droidloom-egress.xml"),
+    )?;
+    fs::copy(
+        repo.join("packaging/arch/org.droidloom.credential.policy"),
+        polkit_actions.join("org.droidloom.credential.policy"),
     )?;
 
     if architecture == Architecture::Aarch64 {

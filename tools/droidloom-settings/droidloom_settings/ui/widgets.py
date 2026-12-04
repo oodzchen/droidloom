@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable
 
 import shiboken6
@@ -145,6 +146,11 @@ def compute_theme_tokens(palette: QtGui.QPalette) -> dict[str, str]:
             hl_fg = white
 
     accent_hover = hl_bg.lighter(110) if is_dark else hl_bg.darker(110)
+    disabled_mix = QtGui.QColor(
+        (hl_bg.red() + win.red()) // 2,
+        (hl_bg.green() + win.green()) // 2,
+        (hl_bg.blue() + win.blue()) // 2,
+    )
 
     if is_dark:
         return {
@@ -153,13 +159,21 @@ def compute_theme_tokens(palette: QtGui.QPalette) -> dict[str, str]:
             "card_bg": win.lighter(110).name(),
             "tile_bg": win.lighter(105).name(),
             "input_bg": base.name(),
+            "track_bg": "rgba(255, 255, 255, 28)",
             "border_subtle": "rgba(255, 255, 255, 26)",
             "border_strong": "rgba(255, 255, 255, 48)",
             "muted_text": "#9aa4b2",
+            "disabled_bg": win.lighter(104).name(),
+            "disabled_fg": "#6b7280",
+            "disabled_border": "rgba(255, 255, 255, 22)",
+            "primary_disabled_bg": disabled_mix.darker(135).name(),
+            "primary_disabled_fg": "rgba(255, 255, 255, 165)",
             "hover_bg": "rgba(255, 255, 255, 18)",
             "accent_bg": hl_bg.name(),
             "accent_fg": hl_fg.name(),
             "accent_hover": accent_hover.name(),
+            "ok_accent": "#22c55e",
+            "err_accent": "#ef4444",
             "danger_fg": "#f87171",
             "danger_border": "rgba(248, 113, 113, 110)",
             "danger_hover": "rgba(239, 68, 68, 36)",
@@ -170,13 +184,21 @@ def compute_theme_tokens(palette: QtGui.QPalette) -> dict[str, str]:
         "card_bg": base.name(),
         "tile_bg": win.darker(102).name(),
         "input_bg": base.name(),
+        "track_bg": "rgba(15, 23, 42, 24)",
         "border_subtle": "rgba(15, 23, 42, 26)",
         "border_strong": "rgba(15, 23, 42, 52)",
         "muted_text": "#5c6675",
+        "disabled_bg": win.darker(103).name(),
+        "disabled_fg": "#94a3b8",
+        "disabled_border": "rgba(15, 23, 42, 22)",
+        "primary_disabled_bg": disabled_mix.lighter(130).name(),
+        "primary_disabled_fg": "rgba(255, 255, 255, 200)",
         "hover_bg": "rgba(15, 23, 42, 14)",
         "accent_bg": hl_bg.name(),
         "accent_fg": hl_fg.name(),
         "accent_hover": accent_hover.name(),
+        "ok_accent": "#16a34a",
+        "err_accent": "#dc2626",
         "danger_fg": "#b91c1c",
         "danger_border": "rgba(185, 28, 28, 95)",
         "danger_hover": "rgba(220, 38, 38, 22)",
@@ -254,7 +276,9 @@ def apply_window_theme(widget: QtWidgets.QWidget) -> dict[str, str]:
             background-color: {t['hover_bg']};
         }}
         QPushButton:disabled {{
-            opacity: 0.55;
+            background-color: {t['disabled_bg']};
+            color: {t['disabled_fg']};
+            border-color: {t['disabled_border']};
         }}
         QPushButton[role="primary"] {{
             background-color: {t['accent_bg']};
@@ -265,6 +289,11 @@ def apply_window_theme(widget: QtWidgets.QWidget) -> dict[str, str]:
         QPushButton[role="primary"]:hover {{
             background-color: {t['accent_hover']};
         }}
+        QPushButton[role="primary"]:disabled {{
+            background-color: {t['primary_disabled_bg']};
+            color: {t['primary_disabled_fg']};
+            border-color: {t['primary_disabled_bg']};
+        }}
         QPushButton[role="danger"] {{
             color: {t['danger_fg']};
             border: 1px solid {t['danger_border']};
@@ -272,6 +301,11 @@ def apply_window_theme(widget: QtWidgets.QWidget) -> dict[str, str]:
         }}
         QPushButton[role="danger"]:hover {{
             background-color: {t['danger_hover']};
+        }}
+        QPushButton[role="danger"]:disabled {{
+            color: {t['disabled_fg']};
+            border-color: {t['disabled_border']};
+            background-color: transparent;
         }}
         QLineEdit {{
             min-height: 26px;
@@ -688,6 +722,296 @@ def wrap_resizable(
     lay.addWidget(handle)
     box.resize_handle = handle  # type: ignore[attr-defined]
     return box
+
+
+class LoadingSpinner(QtWidgets.QWidget):
+    """Palette-aware rotating arc spinner that runs only while started and visible."""
+
+    def __init__(self, size: int = 16, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._size = max(12, size)
+        self._angle = 0
+        self._running = False
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self._advance)
+        self.setFixedSize(self._size, self._size)
+
+    def start(self) -> None:
+        self._running = True
+        if self.isVisible() and not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def stop(self) -> None:
+        self._running = False
+        if self._timer.isActive():
+            self._timer.stop()
+        self.update()
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def _advance(self) -> None:
+        self._angle = (self._angle + 12) % 360
+        self.update()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        if self._running and not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        super().hideEvent(event)
+        if self._timer.isActive():
+            self._timer.stop()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        tokens = compute_theme_tokens(self.palette())
+        track_color = QtGui.QColor(
+            255, 255, 255, 36
+        ) if tokens["is_dark"] == "1" else QtGui.QColor(15, 23, 42, 32)
+        arc_color = QtGui.QColor(tokens["accent_bg"])
+
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        margin = 2.0
+        rect = QtCore.QRectF(margin, margin, self.width() - 2 * margin, self.height() - 2 * margin)
+
+        pen_track = QtGui.QPen(track_color, 2.2)
+        pen_track.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        p.setPen(pen_track)
+        p.drawEllipse(rect)
+
+        pen_arc = QtGui.QPen(arc_color, 2.2)
+        pen_arc.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        p.setPen(pen_arc)
+        p.drawArc(rect, (90 - self._angle) * 16, -270 * 16)
+
+
+class BusyProgressBar(QtWidgets.QProgressBar):
+    """Custom-painted progress bar supporting indeterminate sweep and determinate shimmer."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._busy = False
+        self._shimmer_active = False
+        self._phase = 0.0
+        self._tone = "accent"
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(25)
+        self._timer.timeout.connect(self._advance)
+        self.setFixedHeight(8)
+        self.setTextVisible(False)
+        self.setRange(0, 100)
+        self.setValue(0)
+
+    def _sync_timer(self) -> None:
+        should_run = (self._busy or self._shimmer_active) and self.isVisible()
+        if should_run and not self._timer.isActive():
+            self._timer.start()
+        elif not should_run and self._timer.isActive():
+            self._timer.stop()
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        if busy:
+            self._shimmer_active = False
+            self.setRange(0, 0)
+        else:
+            if self.maximum() == 0 and self.minimum() == 0:
+                self.setRange(0, 100)
+        self._sync_timer()
+        self.update()
+
+    def set_progress(self, percent: int, active: bool = True) -> None:
+        clamped = max(0, min(100, int(percent)))
+        self._busy = False
+        if self.minimum() != 0 or self.maximum() != 100:
+            self.setRange(0, 100)
+        self.setValue(clamped)
+        self._shimmer_active = active and 0 < clamped < 100
+        self._sync_timer()
+        self.update()
+
+    def is_busy(self) -> bool:
+        return self._busy
+
+    def set_tone(self, tone: str) -> None:
+        self._tone = tone
+        self.update()
+
+    def _advance(self) -> None:
+        self._phase = (self._phase + 0.018) % 1.0
+        self.update()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        super().hideEvent(event)
+        if self._timer.isActive():
+            self._timer.stop()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        tokens = compute_theme_tokens(self.palette())
+        track_color = QtGui.QColor(
+            255, 255, 255, 30
+        ) if tokens["is_dark"] == "1" else QtGui.QColor(15, 23, 42, 26)
+        if self._tone == "ok":
+            fill_color = QtGui.QColor(tokens["ok_accent"])
+        elif self._tone == "err":
+            fill_color = QtGui.QColor(tokens["err_accent"])
+        else:
+            fill_color = QtGui.QColor(tokens["accent_bg"])
+
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 2.0 or h <= 2.0:
+            return
+        radius = h / 2.0
+        track_rect = QtCore.QRectF(0.0, 0.0, w, h)
+        p.setBrush(track_color)
+        p.drawRoundedRect(track_rect, radius, radius)
+
+        p.setBrush(fill_color)
+        if self._busy or (self.maximum() == 0 and self.minimum() == 0):
+            seg_w = max(24.0, w * 0.34)
+            # Smooth back-and-forth cosine sweep
+            t = 0.5 - 0.5 * math.cos(self._phase * 2.0 * math.pi)
+            x = t * max(0.0, w - seg_w)
+            seg_rect = QtCore.QRectF(x, 0.0, min(seg_w, w), h)
+            p.drawRoundedRect(seg_rect, radius, radius)
+        else:
+            span = self.maximum() - self.minimum()
+            ratio = 0.0 if span <= 0 else max(0.0, min(1.0, (self.value() - self.minimum()) / span))
+            if ratio > 0.0:
+                fill_w = min(w, max(h, w * ratio))
+                fill_rect = QtCore.QRectF(0.0, 0.0, fill_w, h)
+                p.drawRoundedRect(fill_rect, radius, radius)
+                if self._shimmer_active and fill_w > 12.0:
+                    path = QtGui.QPainterPath()
+                    path.addRoundedRect(fill_rect, radius, radius)
+                    p.save()
+                    p.setClipPath(path)
+                    shimmer_w = max(28.0, fill_w * 0.45)
+                    sx = -shimmer_w + self._phase * (fill_w + shimmer_w)
+                    grad = QtGui.QLinearGradient(sx, 0.0, sx + shimmer_w, 0.0)
+                    grad.setColorAt(0.0, QtGui.QColor(255, 255, 255, 0))
+                    grad.setColorAt(0.5, QtGui.QColor(255, 255, 255, 95))
+                    grad.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
+                    p.setBrush(grad)
+                    p.drawRect(QtCore.QRectF(sx, 0.0, shimmer_w, h))
+                    p.restore()
+
+
+class CollapsibleSection(QtWidgets.QFrame):
+    """Compact expandable/collapsible card with an elided right-side summary."""
+
+    toggled = QtCore.Signal(bool)
+
+    def __init__(
+        self,
+        title: str,
+        summary: str = "",
+        expanded: bool = False,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("subCard")
+        self._title = title
+        self._expanded = expanded
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self._header = QtWidgets.QToolButton(self)
+        self._header.setCheckable(True)
+        self._header.setChecked(expanded)
+        self._header.setAutoRaise(True)
+        self._header.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._header.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self._header.setStyleSheet(
+            "QToolButton { border: none; background: transparent; padding: 8px 12px; }"
+            "QToolButton:hover { background-color: rgba(128, 128, 128, 22); border-radius: 6px; }"
+        )
+        self._header.toggled.connect(self._on_header_toggled)
+
+        hdr_lay = QtWidgets.QHBoxLayout(self._header)
+        hdr_lay.setContentsMargins(12, 8, 12, 8)
+        hdr_lay.setSpacing(8)
+
+        self._chevron_lbl = QtWidgets.QLabel("▾" if expanded else "▸", self._header)
+        self._chevron_lbl.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        hdr_lay.addWidget(self._chevron_lbl)
+
+        self._title_lbl = QtWidgets.QLabel(title, self._header)
+        title_font = self._title_lbl.font()
+        title_font.setBold(True)
+        self._title_lbl.setFont(title_font)
+        self._title_lbl.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        hdr_lay.addWidget(self._title_lbl)
+
+        self._summary_lbl = ElidingLabel(summary, muted=True, parent=self._header)
+        self._summary_lbl.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        self._summary_lbl.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        hdr_lay.addWidget(self._summary_lbl, 1)
+
+        root.addWidget(self._header)
+
+        self._body = QtWidgets.QWidget(self)
+        self._body_lay = QtWidgets.QVBoxLayout(self._body)
+        self._body_lay.setContentsMargins(12, 2, 12, 10)
+        self._body_lay.setSpacing(8)
+        self._body.setVisible(expanded)
+        root.addWidget(self._body)
+
+    def body_layout(self) -> QtWidgets.QVBoxLayout:
+        return self._body_lay
+
+    def set_title(self, text: str) -> None:
+        self._title = text
+        self._title_lbl.setText(text)
+
+    def set_summary(self, text: str) -> None:
+        self._summary_lbl.setText(text)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        if self._header.isChecked() != expanded:
+            self._header.setChecked(expanded)
+        else:
+            self._apply_expanded(expanded)
+
+    def _on_header_toggled(self, checked: bool) -> None:
+        self._apply_expanded(checked)
+        self.toggled.emit(checked)
+
+    def _apply_expanded(self, expanded: bool) -> None:
+        self._expanded = expanded
+        self._chevron_lbl.setText("▾" if expanded else "▸")
+        self._body.setVisible(expanded)
+        self._body.updateGeometry()
+        if self.layout() is not None:
+            self.layout().invalidate()
+        self.updateGeometry()
+        p = self.parentWidget()
+        if p is not None and p.layout() is not None:
+            p.layout().invalidate()
+            p.updateGeometry()
 
 
 class _StatusDot(QtWidgets.QWidget):

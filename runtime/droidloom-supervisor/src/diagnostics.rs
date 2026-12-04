@@ -141,7 +141,7 @@ fn package_uid(listing: &str, package: &str) -> Result<u32, ControlError> {
     )))
 }
 
-fn read_tail(mut reader: impl Read, limit: usize) -> io::Result<String> {
+pub(super) fn read_tail(mut reader: impl Read, limit: usize) -> io::Result<String> {
     let mut tail = VecDeque::with_capacity(limit);
     let mut buffer = [0; 8192];
     let mut truncated = false;

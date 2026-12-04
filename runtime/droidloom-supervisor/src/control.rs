@@ -894,10 +894,9 @@ impl Daemon {
             )
         })?;
         apk::validate(&file)?;
+        self.progress.report("Checking Android runtime... (5%)");
         let pid = active.ready_init(&self.progress)?;
-        self.progress
-            .report("Android is ready. Installing the APK (up to 115 seconds)...");
-        apk::install(pid, user, file)?;
+        apk::install_with_progress(pid, user, file, &mut |message| self.progress.report(message))?;
         Ok(self.success(
             "APK installed successfully; the application catalog will refresh automatically",
         ))

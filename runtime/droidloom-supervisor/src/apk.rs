@@ -1,15 +1,21 @@
 //! APK descriptor transport and bounded package-manager invocation.
 
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::{ControlError, diagnostics, io_error};
 
 const MAX_APK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 65_536;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+const STDOUT_TAIL_LIMIT: usize = 64 * 1024;
+const STDERR_TAIL_LIMIT: usize = 16 * 1024;
 
 pub(super) fn validate(file: &File) -> Result<u64, ControlError> {
     let metadata = file.metadata().map_err(|e| io_error("inspect APK", e))?;
@@ -29,12 +35,132 @@ pub(super) fn validate(file: &File) -> Result<u64, ControlError> {
     Ok(metadata.len())
 }
 
-pub(super) fn install(pid: u32, user: u32, mut file: File) -> Result<(), ControlError> {
+pub(super) fn format_transfer_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    #[allow(clippy::cast_precision_loss)] // Display size in KiB/MiB/GiB needs only 1 decimal.
+    let mut value = bytes as f64;
+    let mut idx = 0;
+    while value >= 1024.0 && idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        idx += 1;
+    }
+    format!("{value:.1} {}", UNITS[idx])
+}
+
+fn stream_to_command(
+    command: &mut Command,
+    mut source: impl Read,
+    total_bytes: u64,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<String, ControlError> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| io_error("start Android command", source))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+
+    let mut written: u64 = 0;
+    let mut last_pct: u64 = 0;
+    let mut last_report = Instant::now();
+    let total_label = format_transfer_size(total_bytes);
+
+    let (copy_error, wait_status, out_res, err_res) = thread::scope(|scope| {
+        let out = scope.spawn(|| diagnostics::read_tail(stdout, STDOUT_TAIL_LIMIT));
+        let err = scope.spawn(|| diagnostics::read_tail(stderr, STDERR_TAIL_LIMIT));
+
+        let mut buffer = [0_u8; STREAM_CHUNK_BYTES];
+        let mut copy_error: Option<io::Error> = None;
+        while written < total_bytes {
+            let remaining = usize::try_from(total_bytes - written).unwrap_or(buffer.len());
+            let limit = remaining.min(buffer.len());
+            let read_count = match source.read(&mut buffer[..limit]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    copy_error = Some(error);
+                    break;
+                }
+            };
+            if let Err(error) = stdin.write_all(&buffer[..read_count]) {
+                if error.kind() != io::ErrorKind::BrokenPipe {
+                    copy_error = Some(error);
+                }
+                break;
+            }
+            written += read_count as u64;
+            let pct = 10 + ((written * 60) / total_bytes.max(1)).min(60);
+            if pct >= last_pct + 2
+                || last_report.elapsed() >= PROGRESS_INTERVAL
+                || written == total_bytes
+            {
+                on_progress(&format!(
+                    "Writing APK to Android: {pct}% ({} / {total_label})",
+                    format_transfer_size(written)
+                ));
+                last_pct = pct;
+                last_report = Instant::now();
+            }
+        }
+        if copy_error.is_none()
+            && written == total_bytes
+            && let Err(error) = stdin.flush()
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            copy_error = Some(error);
+        }
+        drop(stdin);
+        if copy_error.is_none() && written == total_bytes {
+            on_progress("APK transferred; Android is verifying and installing... (75%)");
+        }
+        (copy_error, child.wait(), out.join(), err.join())
+    });
+
+    if let Some(error) = copy_error {
+        return Err(io_error("stream APK to Android", error));
+    }
+    let status = wait_status.map_err(|source| io_error("wait for Android command", source))?;
+    let read_stream = |result: thread::Result<io::Result<String>>| {
+        result
+            .map_err(|_| ControlError::Invalid("Android command output reader failed".into()))?
+            .map_err(|source| io_error("read Android command output", source))
+    };
+    let stdout = read_stream(out_res)?;
+    let stderr = read_stream(err_res)?;
+    if !status.success() {
+        if matches!(status.code(), Some(124 | 137)) {
+            return Err(super::android_operation_timeout("Android command"));
+        }
+        return Err(ControlError::Invalid(format!(
+            "Android command failed ({status}): {stderr}{stdout}"
+        )));
+    }
+    Ok(if stderr.is_empty() {
+        stdout
+    } else {
+        format!("{stderr}{stdout}")
+    })
+}
+
+pub(super) fn install_with_progress(
+    pid: u32,
+    user: u32,
+    mut file: File,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<(), ControlError> {
     let bytes = validate(&file)?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| io_error("rewind APK", e))?;
+    on_progress("Preparing APK install... (5%)");
     let mut command = install_command(pid, user, bytes);
-    let output = diagnostics::capture_with_stdin(&mut command, Stdio::from(file))
+    let output = stream_to_command(&mut command, file, bytes, on_progress)
         .map_err(|error| ControlError::Invalid(format!("APK installation failed: {error}")))?;
     check_result(&output)
 }
@@ -301,5 +427,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output.as_bytes(), b"PK\x03\x04test payload");
+    }
+
+    #[test]
+    fn format_transfer_size_renders_binary_units() {
+        assert_eq!(format_transfer_size(512), "512 B");
+        assert_eq!(format_transfer_size(1536), "1.5 KiB");
+        assert_eq!(format_transfer_size(5 * 1024 * 1024), "5.0 MiB");
+    }
+
+    #[test]
+    fn streaming_apk_transfer_reports_exact_percentages_and_surfaces_early_exit() {
+        let payload = vec![b'A'; 200_000];
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&payload).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut progress = Vec::new();
+        let mut cmd = droidloom_cpu_placement::command("/usr/bin/wc");
+        cmd.arg("-c");
+        let output = stream_to_command(
+            &mut cmd,
+            file,
+            payload.len() as u64,
+            &mut |msg| progress.push(msg.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(output.trim(), "200000");
+        assert!(progress.iter().any(|m| m.contains("70%")));
+        assert!(progress.last().is_some_and(|m| m.contains("75%")));
+
+        let mut early = Command::new("/bin/sh");
+        early.args(["-c", "echo 'Failure [INSTALL_FAILED_ABORTED]' >&2; exit 1"]);
+        let cursor = std::io::Cursor::new(vec![b'B'; 1_000_000]);
+        let mut broken_progress = Vec::new();
+        let err = stream_to_command(
+            &mut early,
+            cursor,
+            1_000_000,
+            &mut |msg| broken_progress.push(msg.to_owned()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("INSTALL_FAILED_ABORTED"));
     }
 }

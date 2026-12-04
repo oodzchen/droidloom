@@ -179,6 +179,8 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user enable --now droidloom-panel.service >/dev/null 2>&1 || true
   if systemctl --user is-active --quiet droidloom-panel.service; then
     systemctl --user restart droidloom-panel.service >/dev/null 2>&1 || true
+    # Orientation sync runs inside droidloom-panel.service; retire any standalone duplicate daemon.
+    systemctl --user disable --now droidloom-orientation-sync.service >/dev/null 2>&1 || true
   fi
 fi
 

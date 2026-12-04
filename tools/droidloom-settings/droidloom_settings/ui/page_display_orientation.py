@@ -400,15 +400,17 @@ class DisplayOrientationPage(QtWidgets.QWidget):
         def fetch():
             sensor = query_host_sensor_status()
             sync_unit = systemctl_user_query("droidloom-orientation-sync.service")
+            panel_unit = systemctl_user_query("droidloom-panel.service")
+            follow_gravity = load_orientation_config().follow_host_gravity
             snap = query_android_snapshot()
             try:
                 disp = self.client.display()
             except Exception:
                 disp = {}
-            return sensor, sync_unit, snap, disp
+            return sensor, sync_unit, panel_unit, follow_gravity, snap, disp
 
         def done(data):
-            sensor, sync_unit, snap, disp = data
+            sensor, sync_unit, panel_unit, follow_gravity, snap, disp = data
             if sensor.get("available"):
                 ori = sensor.get("orientation", "undefined")
                 mapped = map_orientation_to_rotation(ori, self.offset_combo.currentIndex())
@@ -417,7 +419,12 @@ class DisplayOrientationPage(QtWidgets.QWidget):
             else:
                 set_pill_tone(self.host_sensor_pill, "重力: 无", "warn")
 
-            if sync_unit.get("ActiveState") == "active":
+            embedded_active = (
+                panel_unit.get("ActiveState") == "active"
+                and follow_gravity
+                and bool(sensor.get("available"))
+            )
+            if sync_unit.get("ActiveState") == "active" or embedded_active:
                 set_pill_tone(self.sync_daemon_pill, "同步: 运行中", "ok")
             else:
                 set_pill_tone(self.sync_daemon_pill, "同步: 未运行", "neutral")
@@ -480,6 +487,27 @@ class DisplayOrientationPage(QtWidgets.QWidget):
         save_orientation_config(self._orient)
 
         def task():
+            panel_unit = systemctl_user_query("droidloom-panel.service")
+            if panel_unit.get("ActiveState") == "active":
+                systemctl_user(["disable", "--now", "droidloom-orientation-sync.service"])
+                try:
+                    from gi.repository import Gio
+
+                    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                    bus.call_sync(
+                        "org.droidloom.ControlCenter",
+                        "/org/droidloom/ControlCenter",
+                        "org.droidloom.ControlCenter",
+                        "ReloadOrientation",
+                        None,
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        3000,
+                        None,
+                    )
+                    return True, ""
+                except Exception:
+                    return systemctl_user(["restart", "droidloom-panel.service"])
             if self._orient.follow_host_gravity:
                 systemctl_user(["enable", "--now", "droidloom-orientation-sync.service"])
                 return systemctl_user(["restart", "droidloom-orientation-sync.service"])

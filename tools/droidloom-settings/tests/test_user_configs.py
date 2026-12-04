@@ -160,6 +160,21 @@ class UserConfigsTests(unittest.TestCase):
             save_panel_env_settings(PanelEnvSettings(mpris_fetch_remote_art=False), config_dir=d)
             self.assertFalse(load_panel_env_settings(config_dir=d).mpris_fetch_remote_art)
 
+    def test_orientation_sync_bridge_respects_disabled_config(self) -> None:
+        from unittest.mock import patch
+        from droidloom_settings.backend.orientation_daemon import OrientationSyncBridge
+
+        bridge = OrientationSyncBridge()
+        disabled = OrientationConfig(follow_host_gravity=False)
+        with patch(
+            "droidloom_settings.backend.orientation_daemon.load_orientation_config",
+            return_value=disabled,
+        ):
+            self.assertFalse(bridge.start(respect_config=True))
+            self.assertFalse(bridge.is_active())
+            self.assertFalse(bridge.reload())
+            self.assertFalse(bridge.is_active())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,5 +9,4 @@ ExecStart=/usr/local/bin/droidloom-braun
 Restart=on-failure
 RestartSec=2
 
-[Install]
-WantedBy=multi-user.target
+# Activated on demand via D-Bus (/usr/share/dbus-1/system-services/org.braun.service)

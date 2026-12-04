@@ -11,6 +11,7 @@ from __future__ import annotations
 import array
 import fcntl
 import logging
+import math
 import mmap
 import os
 import select
@@ -22,12 +23,30 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-import cv2
 import libcamera
-import numpy as np
 from gi.repository import Gio, GLib
+
+if TYPE_CHECKING:
+    import numpy as np
+
+_CV_NP_LOCK = threading.Lock()
+_CV_NP_CACHE: Optional[Tuple[Any, Any]] = None
+
+
+def _load_cv_np() -> Tuple[Any, Any]:
+    """Lazily import cv2 and numpy only when a camera stream actually starts."""
+    global _CV_NP_CACHE
+    if _CV_NP_CACHE is not None:
+        return _CV_NP_CACHE
+    with _CV_NP_LOCK:
+        if _CV_NP_CACHE is None:
+            import cv2
+            import numpy as np
+
+            _CV_NP_CACHE = (cv2, np)
+        return _CV_NP_CACHE
 
 logging.basicConfig(
     level=logging.INFO,
@@ -130,6 +149,7 @@ def center_crop_aspect(img: np.ndarray, target_w: int, target_h: int) -> np.ndar
 def apply_zoom(img: np.ndarray, zoom: float) -> np.ndarray:
     if zoom <= 1.01:
         return img
+    cv2, _ = _load_cv_np()
     h, w = img.shape[:2]
     crop_w = max(16, int(round(w / zoom)))
     crop_h = max(16, int(round(h / zoom)))
@@ -142,6 +162,7 @@ def apply_zoom(img: np.ndarray, zoom: float) -> np.ndarray:
 def apply_orientation(img: np.ndarray, orientation: libcamera.Orientation) -> np.ndarray:
     if orientation == libcamera.Orientation.Rotate0:
         return img
+    cv2, _ = _load_cv_np()
     if orientation == libcamera.Orientation.Rotate180:
         return cv2.rotate(img, cv2.ROTATE_180)
     if orientation == libcamera.Orientation.Rotate90:
@@ -159,7 +180,23 @@ class BraunDaemon:
         self.active_lock = threading.Lock()
         self.active_cancel: Optional[threading.Event] = None
         self.active_thread: Optional[threading.Thread] = None
+        self.open_sessions: int = 0
+        self.last_activity: float = time.monotonic()
         self._discover_cameras()
+
+    def touch_activity(self) -> None:
+        with self.active_lock:
+            self.last_activity = time.monotonic()
+
+    def is_idle_expired(self, timeout_s: float) -> bool:
+        if timeout_s <= 0:
+            return False
+        with self.active_lock:
+            return (
+                self.open_sessions == 0
+                and self.active_thread is None
+                and (time.monotonic() - self.last_activity) >= timeout_s
+            )
 
     def _discover_cameras(self) -> None:
         used_ids: Dict[str, int] = {}
@@ -209,6 +246,7 @@ class BraunDaemon:
             )
 
     def cameras_variant(self) -> GLib.Variant:
+        self.touch_activity()
         entries = []
         for info in self.cameras:
             entries.append(
@@ -230,6 +268,10 @@ class BraunDaemon:
         )
         client_fd = os.dup(client_sock.fileno())
         client_sock.close()
+
+        with self.active_lock:
+            self.open_sessions += 1
+            self.last_activity = time.monotonic()
 
         thread = threading.Thread(
             target=self._serve_session,
@@ -384,6 +426,9 @@ class BraunDaemon:
                 except Exception:
                     pass
             self._release_camera_slot(cancel)
+            with self.active_lock:
+                self.open_sessions = max(0, self.open_sessions - 1)
+                self.last_activity = time.monotonic()
             try:
                 sock.close()
             except Exception:
@@ -579,6 +624,7 @@ class CameraStream:
                             continue
                         got += 1
                         if got >= target_frames:
+                            _, np = _load_cv_np()
                             buf = req.buffers[self.stream]
                             plane = buf.planes[0]
                             mm, fd = self.buf_maps[plane.fd]
@@ -606,7 +652,7 @@ class CameraStream:
             )
 
     def set_zoom(self, zoom: float) -> None:
-        if np.isfinite(zoom):
+        if math.isfinite(zoom):
             self.zoom = max(1.0, min(4.0, float(zoom)))
 
     def request_focus(self, _x: float, _y: float) -> None:
@@ -648,6 +694,7 @@ class CameraStream:
                     source = self._capture_full_res()
                 except Exception as exc:
                     LOG.warning("full-res capture failed, falling back to preview: %s", exc)
+            cv2, _ = _load_cv_np()
             img = apply_zoom(source, self.zoom)
             if self.info.facing == "front":
                 img = cv2.flip(img, 1)
@@ -696,6 +743,7 @@ class CameraStream:
                 pass
 
     def handle_camera_events(self) -> None:
+        cv2, np = _load_cv_np()
         ready = self.cm.get_ready_requests()
         for req in ready:
             if self.stream not in req.buffers:
@@ -801,11 +849,20 @@ class CameraStream:
         LOG.info("closed camera %s", self.info.id)
 
 
+def _idle_timeout_seconds() -> float:
+    raw = os.environ.get("DROIDLOOM_BRAUN_IDLE_TIMEOUT", "60.0").strip()
+    try:
+        return float(raw)
+    except ValueError:
+        return 60.0
+
+
 def main() -> int:
     daemon = BraunDaemon()
     node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
     iface_info = node_info.interfaces[0]
     loop = GLib.MainLoop()
+    idle_timeout = _idle_timeout_seconds()
 
     def on_method_call(
         _conn: Gio.DBusConnection,
@@ -879,9 +936,26 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    idle_source_id = 0
+    if idle_timeout > 0:
+
+        def check_idle() -> bool:
+            if daemon.is_idle_expired(idle_timeout):
+                LOG.info(
+                    "idle for %.0fs with no active camera sessions; exiting (D-Bus activatable)",
+                    idle_timeout,
+                )
+                loop.quit()
+                return False
+            return True
+
+        idle_source_id = GLib.timeout_add_seconds(15, check_idle)
+
     try:
         loop.run()
     finally:
+        if idle_source_id:
+            GLib.source_remove(idle_source_id)
         Gio.bus_unown_name(owner_id)
     return 0
 

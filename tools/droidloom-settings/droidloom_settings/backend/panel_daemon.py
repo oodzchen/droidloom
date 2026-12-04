@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from .mpris_bridge import AndroidMprisBridgeManager
+from .orientation_daemon import OrientationSyncBridge
 from .panel_controller import PanelController
 from .user_configs import load_panel_config
 
@@ -90,6 +91,9 @@ INTROSPECTION_XML = f"""
     <method name="OpenApkInstaller">
       <arg type="b" name="ok" direction="out"/>
       <arg type="s" name="message" direction="out"/>
+    </method>
+    <method name="ReloadOrientation">
+      <arg type="b" name="active" direction="out"/>
     </method>
     <signal name="StateChanged">
       <arg type="s" name="state_json"/>
@@ -287,6 +291,8 @@ class ControlCenterService:
         pool: ThreadPoolExecutor | None = None,
         mpris_manager: Any | None = None,
         enable_mpris: bool = True,
+        orientation_bridge: Any | None = None,
+        enable_orientation: bool = False,
     ) -> None:
         from gi.repository import Gio, GLib
 
@@ -305,6 +311,13 @@ class ControlCenterService:
             self._mpris_manager.start()
         else:
             self._mpris_manager = None
+        if orientation_bridge is not None:
+            self._orientation_bridge: Any | None = orientation_bridge
+        elif enable_orientation:
+            self._orientation_bridge = OrientationSyncBridge()
+            self._orientation_bridge.start(respect_config=True)
+        else:
+            self._orientation_bridge = None
         self._node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
         self._reg_id = connection.register_object(
             OBJECT_PATH,
@@ -316,6 +329,8 @@ class ControlCenterService:
         self._GLib = GLib
 
     def close(self) -> None:
+        if self._orientation_bridge is not None:
+            self._orientation_bridge.close()
         if self._mpris_manager is not None:
             self._mpris_manager.close()
         if self._reg_id:
@@ -617,6 +632,13 @@ class ControlCenterService:
             self._reply_action(
                 invocation, "open_apk_installer", self.controller.open_apk_installer
             )
+        elif method_name == "ReloadOrientation":
+            active = (
+                bool(self._orientation_bridge.reload())
+                if self._orientation_bridge is not None
+                else False
+            )
+            invocation.return_value(self._GLib.Variant("(b)", (active,)))
         else:
             invocation.return_dbus_error(
                 "org.freedesktop.DBus.Error.UnknownMethod",
@@ -636,7 +658,7 @@ def run_panel_daemon() -> int:
     service_holder: list[ControlCenterService] = []
 
     def on_bus_acquired(connection: Any, _name: str) -> None:
-        service_holder.append(ControlCenterService(connection))
+        service_holder.append(ControlCenterService(connection, enable_orientation=True))
 
     def on_name_lost(_connection: Any, _name: str) -> None:
         loop.quit()

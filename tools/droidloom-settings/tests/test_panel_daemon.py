@@ -331,6 +331,64 @@ class PanelDaemonTests(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
+    def test_reload_orientation_introspection_and_handler(self) -> None:
+        from types import SimpleNamespace
+        from gi.repository import Gio, GLib
+        from droidloom_settings.backend.panel_daemon import INTROSPECTION_XML
+
+        node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+        methods = {m.name: m for m in node_info.interfaces[0].methods}
+        self.assertIn("ReloadOrientation", methods)
+
+        calls: list[str] = []
+
+        class _FakeBridge:
+            def reload(self) -> bool:
+                calls.append("reload")
+                return True
+
+            def close(self) -> None:
+                calls.append("close")
+
+        class _FakeConn:
+            def register_object(self, *_args):
+                return 1
+
+            def unregister_object(self, _reg_id):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ctrl = PanelController(
+                client=_DummyClient(),
+                cache_dir=t / "cache",
+                config_dir=t / "cfg",
+                apps_dir=t / "apps",
+            )
+            ctrl.notif_bridge = SimpleNamespace(close=lambda: None)
+            svc = ControlCenterService(
+                _FakeConn(),
+                controller=ctrl,
+                enable_mpris=False,
+                orientation_bridge=_FakeBridge(),
+            )
+            returned: list[Any] = []
+
+            class _FakeInvocation:
+                def return_value(self, variant):
+                    returned.append(variant.unpack())
+
+                def return_dbus_error(self, *_args):
+                    raise AssertionError("unexpected dbus error")
+
+            svc._handle_method_call(
+                None, ":1.0", OBJECT_PATH, INTERFACE_NAME, "ReloadOrientation", None, _FakeInvocation()
+            )
+            self.assertEqual(calls, ["reload"])
+            self.assertEqual(returned, [(True,)])
+            svc.close()
+            self.assertEqual(calls, ["reload", "close"])
+
 
 if __name__ == "__main__":
     unittest.main()

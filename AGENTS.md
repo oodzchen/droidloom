@@ -51,6 +51,32 @@ Use Rust for new tooling; shell is reserved for required upstream interfaces and
 PKGBUILD functions. Explain why administrator access is needed before requesting
 it. Package builds use rootless Podman and need no host sudo.
 
+## Fedora fast local builds
+
+Preserve `.work/fedora` and avoid `--clean` so the Fedora builder container,
+`aosp-source`, `android-out`, `ccache`, `mesa-source`, and `cargo` caches stay
+warm. Use the faster paths below only when your edits stay strictly within their
+scope; otherwise run a normal incremental `build-rpm` so debugging is never
+affected by stale artifacts:
+
+- **Settings / Plasma widget only** (`tools/droidloom-settings/`): run
+  `bash tools/droidloom-settings/install-user.sh` (~5–10 s, no RPM rebuild).
+- **Host Rust or Fedora packaging only** (`runtime/`, `graphics/`,
+  `packaging/fedora/`, with no `android/` or wire-protocol changes): reuse a
+  matching pre-staged Android payload with
+  `cargo run --locked -j 1 -p droidloom-package -- build-rpm --jobs 6 --payload "$PWD/.work/fedora/prebuilt-payload"`
+  (~20 s–2 min). Keep the payload outside `.work/fedora/build/fedora-stage/`
+  because the container clears `/build/fedora-stage` on each run.
+- **Android framework, AOSP patch, protocol, or pinned-input changes**: run the
+  normal incremental build without `--payload`:
+  `cargo run --locked -j 1 -p droidloom-package -- build-rpm --jobs 6`
+  (~3–10 min with warm caches). Refresh `.work/fedora/prebuilt-payload` whenever
+  Android outputs change so future `--payload` builds stay in sync.
+- **Reinstalling the same release**: move or back up existing RPMs under
+  `dist/fedora/<version>-<release>/<arch>/` before rebuilding (or bump
+  `packaging/arch/version.json`), then stop Droidloom (`droidloomctl stop`) and
+  apply the new RPMs with `sudo dnf reinstall`.
+
 ## Phone release loop
 
 Every ARM64 phone runs the aarch64 package pair, set up on the phone by

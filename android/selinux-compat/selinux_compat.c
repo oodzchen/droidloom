@@ -70,6 +70,11 @@ extern int memcmp(const void *s1, const void *s2, size_t n);
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+#include <dlfcn.h>
+#include <jni.h>
+#include <sys/system_properties.h>
+#endif
 #endif
 
 static const char kProcessContext[] = "u:r:droidloom_unconfined:s0";
@@ -264,6 +269,354 @@ int setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
   errno = saved_errno;
   return (int)syscall(__NR_setresgid, rgid, egid, sgid);
 }
+
+#if defined(__x86_64__)
+static const char kArm64AbiValue[] = "arm64-v8a";
+
+typedef bool (*native_bridge_initialized_fn)(void);
+typedef bool (*initialize_native_bridge_fn)(JNIEnv *, const char *);
+typedef int (*android_log_print_fn)(int, const char *, const char *, ...);
+typedef int (*sysprop_get_fn)(const char *, char *);
+typedef int (*sysprop_read_fn)(const prop_info *, char *, char *);
+typedef void (*sysprop_read_callback_fn)(
+    const prop_info *, void (*)(void *, const char *, const char *, uint32_t),
+    void *);
+
+static __thread bool g_in_abi_prop_hook = false;
+static __thread bool g_resolving_sysprop = false;
+static int g_arm64_bridge_pid = -1;
+
+static bool is_arm64_native_bridge_app(void) {
+  if (g_in_abi_prop_hook) {
+    return false;
+  }
+  if (getenv(kCellMarker) == NULL) {
+    return false;
+  }
+  if ((uid_t)syscall(__NR_getuid) < 10000U) {
+    return false;
+  }
+
+  pid_t current_pid = (pid_t)syscall(__NR_getpid);
+  if (__atomic_load_n(&g_arm64_bridge_pid, __ATOMIC_ACQUIRE) ==
+      (int)current_pid) {
+    return true;
+  }
+
+  g_in_abi_prop_hook = true;
+
+  static pid_t cached_nb_pid = -1;
+  static native_bridge_initialized_fn cached_nb_init_fn = NULL;
+
+  native_bridge_initialized_fn fn = NULL;
+
+  if (__atomic_load_n(&cached_nb_pid, __ATOMIC_ACQUIRE) == current_pid) {
+    fn = __atomic_load_n(&cached_nb_init_fn, __ATOMIC_ACQUIRE);
+  } else {
+    void *handle = dlopen("libnativebridge.so", RTLD_NOLOAD | RTLD_LAZY);
+    void *sym = NULL;
+    if (handle != NULL) {
+      sym = dlsym(handle, "NativeBridgeInitialized");
+    }
+    if (sym == NULL) {
+      sym = dlsym(RTLD_DEFAULT, "NativeBridgeInitialized");
+    }
+    fn = (native_bridge_initialized_fn)sym;
+    __atomic_store_n(&cached_nb_init_fn, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&cached_nb_pid, current_pid, __ATOMIC_RELEASE);
+  }
+
+  bool initialized = (fn != NULL && fn());
+  g_in_abi_prop_hook = false;
+  return initialized;
+}
+
+static void log_aligned_abi_fields(pid_t pid, const char *cpu_abi,
+                                   const char *supported_abi0) {
+  void *log_handle = dlopen("liblog.so", RTLD_NOLOAD | RTLD_LAZY);
+  void *sym = NULL;
+  if (log_handle != NULL) {
+    sym = dlsym(log_handle, "__android_log_print");
+  }
+  if (sym == NULL) {
+    sym = dlsym(RTLD_DEFAULT, "__android_log_print");
+  }
+  android_log_print_fn log_print = (android_log_print_fn)sym;
+  if (log_print != NULL) {
+    // ANDROID_LOG_INFO == 4
+    log_print(4, "DroidloomAbiCompat",
+              "aligned Build ABI fields for arm64 process pid=%d CPU_ABI=%s "
+              "SUPPORTED_ABIS[0]=%s",
+              (int)pid, cpu_abi != NULL ? cpu_abi : "(null)",
+              supported_abi0 != NULL ? supported_abi0 : "(null)");
+  }
+}
+
+static bool set_build_static_object_field(JNIEnv *env, jclass build_cls,
+                                          const char *name, const char *sig,
+                                          jobject value) {
+  jfieldID fid = (*env)->GetStaticFieldID(env, build_cls, name, sig);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    return false;
+  }
+  if (fid == NULL) {
+    return false;
+  }
+  (*env)->SetStaticObjectField(env, build_cls, fid, value);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    return false;
+  }
+  return true;
+}
+
+static void align_java_build_abi_fields(JNIEnv *env) {
+  if (env == NULL) {
+    return;
+  }
+  if ((*env)->PushLocalFrame(env, 16) < 0) {
+    (*env)->ExceptionClear(env);
+    return;
+  }
+
+  jclass build_cls = (*env)->FindClass(env, "android/os/Build");
+  if ((*env)->ExceptionCheck(env) || build_cls == NULL) {
+    (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return;
+  }
+
+  jclass string_cls = (*env)->FindClass(env, "java/lang/String");
+  if ((*env)->ExceptionCheck(env) || string_cls == NULL) {
+    (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return;
+  }
+
+  jstring arm64 = (*env)->NewStringUTF(env, kArm64AbiValue);
+  jstring empty = (*env)->NewStringUTF(env, "");
+  if ((*env)->ExceptionCheck(env) || arm64 == NULL || empty == NULL) {
+    (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return;
+  }
+
+  jobjectArray supported_abis = (*env)->NewObjectArray(env, 1, string_cls, arm64);
+  jobjectArray supported_64_abis =
+      (*env)->NewObjectArray(env, 1, string_cls, arm64);
+  if ((*env)->ExceptionCheck(env) || supported_abis == NULL ||
+      supported_64_abis == NULL) {
+    (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return;
+  }
+
+  (void)set_build_static_object_field(env, build_cls, "CPU_ABI",
+                                      "Ljava/lang/String;", arm64);
+  (void)set_build_static_object_field(env, build_cls, "CPU_ABI2",
+                                      "Ljava/lang/String;", empty);
+  (void)set_build_static_object_field(env, build_cls, "SUPPORTED_ABIS",
+                                      "[Ljava/lang/String;", supported_abis);
+  (void)set_build_static_object_field(
+      env, build_cls, "SUPPORTED_64_BIT_ABIS", "[Ljava/lang/String;",
+      supported_64_abis);
+
+  // Read back CPU_ABI and SUPPORTED_ABIS[0] to verify the updated Build view.
+  const char *cpu_abi_cstr = NULL;
+  const char *supported0_cstr = NULL;
+  jstring read_cpu_abi = NULL;
+  jstring read_supported0 = NULL;
+
+  jfieldID cpu_abi_fid =
+      (*env)->GetStaticFieldID(env, build_cls, "CPU_ABI", "Ljava/lang/String;");
+  if (!(*env)->ExceptionCheck(env) && cpu_abi_fid != NULL) {
+    read_cpu_abi =
+        (jstring)(*env)->GetStaticObjectField(env, build_cls, cpu_abi_fid);
+    if (!(*env)->ExceptionCheck(env) && read_cpu_abi != NULL) {
+      cpu_abi_cstr = (*env)->GetStringUTFChars(env, read_cpu_abi, NULL);
+    }
+  }
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+  }
+
+  jfieldID supported_fid = (*env)->GetStaticFieldID(
+      env, build_cls, "SUPPORTED_ABIS", "[Ljava/lang/String;");
+  if (!(*env)->ExceptionCheck(env) && supported_fid != NULL) {
+    jobjectArray read_arr = (jobjectArray)(*env)->GetStaticObjectField(
+        env, build_cls, supported_fid);
+    if (!(*env)->ExceptionCheck(env) && read_arr != NULL &&
+        (*env)->GetArrayLength(env, read_arr) > 0) {
+      read_supported0 =
+          (jstring)(*env)->GetObjectArrayElement(env, read_arr, 0);
+      if (!(*env)->ExceptionCheck(env) && read_supported0 != NULL) {
+        supported0_cstr =
+            (*env)->GetStringUTFChars(env, read_supported0, NULL);
+      }
+    }
+  }
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+  }
+
+  log_aligned_abi_fields((pid_t)syscall(__NR_getpid), cpu_abi_cstr,
+                         supported0_cstr);
+
+  if (read_cpu_abi != NULL && cpu_abi_cstr != NULL) {
+    (*env)->ReleaseStringUTFChars(env, read_cpu_abi, cpu_abi_cstr);
+  }
+  if (read_supported0 != NULL && supported0_cstr != NULL) {
+    (*env)->ReleaseStringUTFChars(env, read_supported0, supported0_cstr);
+  }
+
+  (*env)->PopLocalFrame(env, NULL);
+}
+
+bool InitializeNativeBridge(JNIEnv *env, const char *instruction_set) {
+  static initialize_native_bridge_fn real_fn = NULL;
+  initialize_native_bridge_fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+  if (fn == NULL) {
+    void *sym = dlsym(RTLD_NEXT, "InitializeNativeBridge");
+    if (sym == NULL || sym == (void *)&InitializeNativeBridge) {
+      void *handle = dlopen("libnativebridge.so", RTLD_NOLOAD | RTLD_LAZY);
+      if (handle != NULL) {
+        sym = dlsym(handle, "InitializeNativeBridge");
+      }
+    }
+    if (sym == NULL || sym == (void *)&InitializeNativeBridge) {
+      return false;
+    }
+    fn = (initialize_native_bridge_fn)sym;
+    __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+  }
+
+  bool ok = fn(env, instruction_set);
+  if (ok && getenv(kCellMarker) != NULL && instruction_set != NULL &&
+      strcmp(instruction_set, "arm64") == 0) {
+    __atomic_store_n(&g_arm64_bridge_pid, (int)syscall(__NR_getpid),
+                     __ATOMIC_RELEASE);
+    align_java_build_abi_fields(env);
+  }
+  return ok;
+}
+
+static const char *aligned_arm64_abi_property(const char *name) {
+  if (name == NULL) {
+    return NULL;
+  }
+  if (strcmp(name, "ro.product.cpu.abi") == 0 ||
+      strcmp(name, "ro.product.cpu.abilist") == 0 ||
+      strcmp(name, "ro.product.cpu.abilist64") == 0 ||
+      strcmp(name, "ro.system.product.cpu.abilist") == 0 ||
+      strcmp(name, "ro.system.product.cpu.abilist64") == 0 ||
+      strcmp(name, "ro.vendor.product.cpu.abilist") == 0 ||
+      strcmp(name, "ro.vendor.product.cpu.abilist64") == 0) {
+    return kArm64AbiValue;
+  }
+  return NULL;
+}
+
+struct abi_prop_callback_ctx {
+  void (*orig_cb)(void *, const char *, const char *, uint32_t);
+  void *orig_cookie;
+};
+
+static void abi_prop_read_trampoline(void *cookie, const char *name,
+                                     const char *value, uint32_t serial) {
+  const struct abi_prop_callback_ctx *ctx =
+      (const struct abi_prop_callback_ctx *)cookie;
+  const char *override_val = aligned_arm64_abi_property(name);
+  ctx->orig_cb(ctx->orig_cookie, name,
+               override_val != NULL ? override_val : value, serial);
+}
+
+static void *resolve_next_sysprop(const char *symbol) {
+  if (g_resolving_sysprop) {
+    return NULL;
+  }
+  g_resolving_sysprop = true;
+  void *sym = dlsym(RTLD_NEXT, symbol);
+  g_resolving_sysprop = false;
+  return sym;
+}
+
+void __system_property_read_callback(
+    const prop_info *pi,
+    void (*callback)(void *, const char *, const char *, uint32_t),
+    void *cookie) {
+  static sysprop_read_callback_fn real_fn = NULL;
+  sysprop_read_callback_fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+  if (fn == NULL) {
+    fn = (sysprop_read_callback_fn)resolve_next_sysprop(
+        "__system_property_read_callback");
+    if (fn == NULL) {
+      return;
+    }
+    __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+  }
+  if (callback == NULL || !is_arm64_native_bridge_app()) {
+    fn(pi, callback, cookie);
+    return;
+  }
+  struct abi_prop_callback_ctx ctx = {
+      .orig_cb = callback,
+      .orig_cookie = cookie,
+  };
+  fn(pi, abi_prop_read_trampoline, &ctx);
+}
+
+int __system_property_read(const prop_info *pi, char *name, char *value) {
+  static sysprop_read_fn real_fn = NULL;
+  sysprop_read_fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+  if (fn == NULL) {
+    fn = (sysprop_read_fn)resolve_next_sysprop("__system_property_read");
+    if (fn == NULL) {
+      return 0;
+    }
+    __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+  }
+  if (!is_arm64_native_bridge_app()) {
+    return fn(pi, name, value);
+  }
+  char prop_name_buf[PROP_NAME_MAX];
+  char *target_name = name != NULL ? name : prop_name_buf;
+  int res = fn(pi, target_name, value);
+  if (res >= 0 && value != NULL) {
+    const char *override_val = aligned_arm64_abi_property(target_name);
+    if (override_val != NULL) {
+      size_t len = sizeof(kArm64AbiValue) - 1;
+      memcpy(value, kArm64AbiValue, len + 1);
+      return (int)len;
+    }
+  }
+  return res;
+}
+
+int __system_property_get(const char *name, char *value) {
+  if (value != NULL && is_arm64_native_bridge_app()) {
+    const char *override_val = aligned_arm64_abi_property(name);
+    if (override_val != NULL) {
+      size_t len = sizeof(kArm64AbiValue) - 1;
+      memcpy(value, kArm64AbiValue, len + 1);
+      return (int)len;
+    }
+  }
+  static sysprop_get_fn real_fn = NULL;
+  sysprop_get_fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+  if (fn == NULL) {
+    fn = (sysprop_get_fn)resolve_next_sysprop("__system_property_get");
+    if (fn == NULL) {
+      if (value != NULL) {
+        value[0] = '\0';
+      }
+      return 0;
+    }
+    __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+  }
+  return fn(name, value);
+}
+#endif
 
 static int copy_context(char **destination, const char *context,
                         bool return_length) {

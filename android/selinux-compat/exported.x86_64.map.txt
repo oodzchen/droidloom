@@ -5,6 +5,18 @@ LIBC {
     openat;
     openat64;
     setresgid;
+    __system_property_get;
+    __system_property_read;
+};
+
+LIBC_O {
+  global:
+    __system_property_read_callback;
+};
+
+LIBNATIVEBRIDGE_1 {
+  global:
+    InitializeNativeBridge;
 };
 
 LIBSELINUX_R {

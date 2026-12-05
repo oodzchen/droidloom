@@ -16,6 +16,7 @@ from ..backend.privilege_governance import (
     set_app_frozen,
     set_max_cached_processes,
     set_system_package_enabled,
+    trim_background_memory,
 )
 from .widgets import (
     ElidingLabel,
@@ -164,8 +165,8 @@ class PrivilegesPage(QtWidgets.QWidget):
         debloat_act.setSpacing(8)
         debloat_act.addWidget(QtWidgets.QLabel("后台上限"))
         self.cached_spin = QtWidgets.QSpinBox()
-        self.cached_spin.setRange(4, 32)
-        self.cached_spin.setValue(10)
+        self.cached_spin.setRange(2, 32)
+        self.cached_spin.setValue(6)
         self.apply_cached_btn = set_button_role(QtWidgets.QPushButton("应用"), "primary")
         self.apply_cached_btn.clicked.connect(self._apply_cached_limit)
         self.reset_cached_btn = QtWidgets.QPushButton("默认")
@@ -174,6 +175,9 @@ class PrivilegesPage(QtWidgets.QWidget):
         self.cached_state_lbl.setProperty("muted", True)
         self.debloat_tab_summary = QtWidgets.QLabel("")
         self.debloat_tab_summary.setProperty("muted", True)
+        self.trim_bg_btn = QtWidgets.QPushButton("清理后台")
+        self.trim_bg_btn.setToolTip("立即结束闲置/缓存中的 Android 后台进程，保留前台应用与服务")
+        self.trim_bg_btn.clicked.connect(self._trim_background_memory)
         self.debloat_apply_btn = set_button_role(QtWidgets.QPushButton("全部停用"), "primary")
         self.debloat_apply_btn.clicked.connect(lambda: self._batch_debloat(True))
         self.debloat_restore_btn = QtWidgets.QPushButton("全部恢复")
@@ -185,6 +189,7 @@ class PrivilegesPage(QtWidgets.QWidget):
         debloat_act.addWidget(self.cached_state_lbl)
         debloat_act.addStretch(1)
         debloat_act.addWidget(self.debloat_tab_summary)
+        debloat_act.addWidget(self.trim_bg_btn)
         debloat_act.addWidget(self.debloat_apply_btn)
         debloat_act.addWidget(self.debloat_restore_btn)
         debloat_tab_lay.addLayout(debloat_act)
@@ -636,7 +641,7 @@ class PrivilegesPage(QtWidgets.QWidget):
             (ok_lim, limit_val, _raw), (ok_sys, rows, _msg) = data
             if ok_lim:
                 if limit_val is not None:
-                    self.cached_spin.setValue(max(4, min(32, limit_val)))
+                    self.cached_spin.setValue(max(2, min(32, limit_val)))
                     self.cached_state_lbl.setText(f"当前: {limit_val}")
                 else:
                     self.cached_state_lbl.setText("当前: 默认")
@@ -709,3 +714,17 @@ class PrivilegesPage(QtWidgets.QWidget):
                 ),
             ),
         )
+
+    def _trim_background_memory(self) -> None:
+        self.trim_bg_btn.setEnabled(False)
+
+        def done(res) -> None:
+            self.trim_bg_btn.setEnabled(True)
+            ok, msg = res
+            show_message(self, "清理后台", msg, is_error=not ok)
+
+        def fail(err: str) -> None:
+            self.trim_bg_btn.setEnabled(True)
+            show_message(self, "清理后台", err, is_error=True)
+
+        spawn_worker(self, self._workers, trim_background_memory, done, fail)

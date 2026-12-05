@@ -629,6 +629,7 @@ impl Daemon {
             )));
         }
 
+        crate::cgroup_delegation::sync_delegated_memory_limits();
         recover_development_cell(&spec).map_err(development_error)?;
         let cell = start_development_cell(spec_path, &spec, &self.config.supervisor)
             .map_err(development_error)?;

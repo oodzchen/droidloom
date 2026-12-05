@@ -23,6 +23,27 @@ CURATED_SYSTEM_PACKAGES: list[tuple[str, str, str]] = [
     ("com.android.dynsystem", "动态系统更新 (DSU)", "GSI 动态镜像测试后台"),
     ("com.android.managedprovisioning", "企业设备托管", "工作资料与 MDM 初始化器"),
     ("com.android.rkpdapp", "远程密钥配发 (RKPD)", "硬件 KeyMint 远端证明服务"),
+    ("com.android.healthconnect.controller", "健康连接控制器", "健康数据聚合与权限管理后台"),
+    ("com.android.health.connect.backuprestore", "健康连接备份", "健康连接数据备份恢复服务"),
+    ("com.android.providers.calendar", "日历存储服务", "系统日历数据库提供程序（无日历需求可停用）"),
+    ("com.android.localtransport", "本地备份传输", "Android 本地备份传输代理"),
+    ("com.android.backupconfirm", "备份恢复确认", "ADB 与云端备份确认界面"),
+    ("com.android.sharedstoragebackup", "共享存储备份", "外部共享存储备份服务"),
+    ("com.android.calllogbackup", "通话记录备份", "蜂窝通话记录备份代理"),
+    ("com.android.wallpaperbackup", "壁纸备份", "系统壁纸状态备份服务"),
+    ("com.android.dreams.phototable", "屏保相册", "闲置屏幕保护程序"),
+    ("com.android.wallpapercropper", "壁纸裁切器", "桌面壁纸裁切组件（独立窗口模式无需壁纸）"),
+    ("com.android.wallpaper.livepicker", "动态壁纸选择器", "动态壁纸挑选后台"),
+    ("com.android.printservice.recommendation", "打印服务推荐", "网络打印机插件推荐服务"),
+    ("com.android.providers.partnerbookmarks", "合作方书签", "预置浏览器合作书签提供程序"),
+    ("com.android.stk", "SIM 卡工具包 (STK)", "蜂窝 SIM 卡应用菜单"),
+    ("com.android.simappdialog", "SIM 应用弹窗", "蜂窝运营商 SIM 安装提示"),
+    ("com.android.carrierdefaultapp", "运营商默认应用", "蜂窝数据网络默认跳转服务"),
+    ("com.android.emergency", "紧急联络信息", "锁屏医疗与紧急呼叫信息服务"),
+    ("com.android.telephony.qns", "蜂窝网络切换 (QNS)", "Wi-Fi 与蜂窝合格网络选择后台"),
+    ("com.google.android.telephony.satellite", "卫星通信服务", "卫星短信与紧急连接后台"),
+    ("com.android.bluetooth", "Android 蓝牙栈", "容器内蓝牙服务（宿主机已接管蓝牙与音频）"),
+    ("com.android.bluetoothmidiservice", "蓝牙 MIDI 服务", "Android 蓝牙 MIDI 乐器桥接"),
 ]
 
 MANAGED_APPOPS: list[tuple[str, str, str]] = [
@@ -92,7 +113,7 @@ def set_max_cached_processes(limit: int | None) -> tuple[bool, str]:
             if item and not item.startswith("max_cached_processes="):
                 cur_parts.append(item)
     if limit is not None:
-        clamped = max(4, min(32, int(limit)))
+        clamped = max(2, min(32, int(limit)))
         cur_parts.append(f"max_cached_processes={clamped}")
 
     if not cur_parts:
@@ -257,3 +278,14 @@ def set_app_op_mode(package: str, op: str, allow: bool) -> tuple[bool, str]:
 
 def set_app_frozen(package: str, frozen: bool) -> tuple[bool, str]:
     return set_system_package_enabled(package, enabled=not frozen)
+
+
+def trim_background_memory() -> tuple[bool, str]:
+    """Ask ActivityManager to terminate all cached/empty background processes."""
+    ok, target = is_adb_connected()
+    if not ok:
+        return False, target
+    ok_cmd, out = adb_shell("am kill-all", selector=target, timeout=10.0)
+    if not ok_cmd:
+        return False, out
+    return True, "已清理全部后台缓存进程"

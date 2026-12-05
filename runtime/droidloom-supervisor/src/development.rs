@@ -1148,12 +1148,76 @@ fn make_mounts_private() -> Result<(), DevelopmentError> {
     mount_syscall(None, Path::new("/"), None, "rprivate")
 }
 
+fn parse_loop_device_output(stdout: &[u8]) -> Option<PathBuf> {
+    let text = std::str::from_utf8(stdout).ok()?.trim();
+    if text.starts_with("/dev/loop") && !text.bytes().any(|b| b.is_ascii_whitespace()) {
+        Some(PathBuf::from(text))
+    } else {
+        None
+    }
+}
+
+fn try_mount_read_only_direct_io(
+    filesystem: &str,
+    image: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    let output = droidloom_cpu_placement::command("losetup")
+        .args(["--find", "--show", "--read-only", "--direct-io=on"])
+        .arg(image)
+        .output()
+        .map_err(|error| format!("execute losetup: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("losetup exited with {}", output.status)
+        } else {
+            format!("losetup failed: {detail}")
+        });
+    }
+    let Some(loop_dev) = parse_loop_device_output(&output.stdout) else {
+        return Err("losetup returned an unexpected device path".into());
+    };
+
+    let mount_result = run_os(
+        "mount",
+        [
+            OsString::from("-t"),
+            OsString::from(filesystem),
+            OsString::from("-o"),
+            OsString::from("ro,nodev,nosuid"),
+            loop_dev.as_os_str().to_owned(),
+            target.as_os_str().to_owned(),
+        ],
+    );
+    // Detach immediately: if mount succeeded, autoclear tears down the loop
+    // device on unmount/namespace exit; if mount failed, release it now.
+    let _ = droidloom_cpu_placement::command("losetup")
+        .args(["-d"])
+        .arg(&loop_dev)
+        .status();
+
+    mount_result.map_err(|error| error.to_string())
+}
+
 fn mount_image(
     filesystem: &str,
     image: &Path,
     target: &Path,
     read_only: bool,
 ) -> Result<(), DevelopmentError> {
+    if read_only {
+        match try_mount_read_only_direct_io(filesystem, image, target) {
+            Ok(()) => return Ok(()),
+            Err(reason) => {
+                eprintln!(
+                    "droidloom-supervisor: direct-io loop mount unavailable for {} ({reason}); falling back to buffered loop",
+                    image.display()
+                );
+            }
+        }
+    }
     let access = if read_only { "ro" } else { "rw" };
     run_os(
         "mount",
@@ -3138,5 +3202,18 @@ service netd /system/bin/netd
         ] {
             assert!(!DROPPED_CELL_CAPABILITIES.contains(&required));
         }
+    }
+
+    #[test]
+    fn parse_loop_device_output_validates_single_loop_path() {
+        assert_eq!(
+            parse_loop_device_output(b"/dev/loop4\n"),
+            Some(PathBuf::from("/dev/loop4"))
+        );
+        assert_eq!(parse_loop_device_output(b"  /dev/loop12 \r\n"), Some(PathBuf::from("/dev/loop12")));
+        assert_eq!(parse_loop_device_output(b""), None);
+        assert_eq!(parse_loop_device_output(b"/dev/sda1\n"), None);
+        assert_eq!(parse_loop_device_output(b"/dev/loop0\n/dev/loop1\n"), None);
+        assert_eq!(parse_loop_device_output(b"/dev/loop0 extra\n"), None);
     }
 }

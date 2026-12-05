@@ -22,7 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 const CONTROL_SOCKET_ENV: &str = "ANDROID_SOCKET_lmkd";
-const MAX_CONTROL_PACKET_BYTES: usize = 64;
+const MAX_CONTROL_PACKET_BYTES: usize = 4096;
 const CONTROL_SOCKET_BACKLOG: libc::c_int = 8;
 
 const LMK_PROCPRIO: u32 = 1;
@@ -34,8 +34,16 @@ const LMK_BOOT_COMPLETED: u32 = 10;
 const LMK_PROCS_PRIO: u32 = 11;
 const LMK_PROCPRIO_RECORD_BYTES: usize = 20;
 
-/// Never kill foreground (`0`), visible (`100`), or system (`< 0`) processes.
-const MIN_RECLAIM_OOM_ADJ: i32 = 200;
+/// Soft reclaim targets cached/previous/idle background apps (`PREVIOUS_APP_ADJ`
+/// 700, `SERVICE_B_ADJ` 800, `CACHED_APP_*` 900-999) when total cgroup memory
+/// (including page cache) reaches `memory.high` or mild PSI pressure.
+const SOFT_RECLAIM_MIN_OOM_ADJ: i32 = 700;
+/// Hard reclaim reaches `PERCEPTIBLE_LOW` and above (`250+`), while protecting
+/// `PERCEPTIBLE_APP_ADJ` (`200`, e.g. IME & active media foreground services).
+const HARD_RECLAIM_MIN_OOM_ADJ: i32 = 250;
+/// Emergency fallback near `memory.max`; still protects foreground (`0`),
+/// visible (`100`), and system (`< 0`) processes.
+const EMERGENCY_RECLAIM_MIN_OOM_ADJ: i32 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcEntry {
@@ -146,7 +154,7 @@ fn handle_packet(
                     let map = state.procs.lock().unwrap_or_else(PoisonError::into_inner);
                     let reclaimable = map
                         .values()
-                        .filter(|entry| entry.oomadj >= MIN_RECLAIM_OOM_ADJ)
+                        .filter(|entry| entry.oomadj >= SOFT_RECLAIM_MIN_OOM_ADJ)
                         .count();
                     (map.len(), reclaimable)
                 };
@@ -271,31 +279,74 @@ fn parse_psi_avg10(text: &str) -> (f64, f64) {
     (some, full)
 }
 
-fn should_reclaim(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MemoryStat {
+    anon: u64,
+    shmem: u64,
+    kernel: u64,
+    file: u64,
+    file_mapped: u64,
+}
+
+impl MemoryStat {
+    /// Non-reclaimable memory charged to the cell (`anon + shmem + kernel`).
+    /// Note that in cgroup v2 `memory.stat`, `shmem` is already a subset of
+    /// `file`, so it must not be added to `file`.
+    fn non_reclaimable_bytes(self) -> u64 {
+        self.anon
+            .saturating_add(self.shmem)
+            .saturating_add(self.kernel)
+    }
+}
+
+fn parse_memory_stat(text: &str) -> MemoryStat {
+    let mut stat = MemoryStat::default();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "anon" => stat.anon = val,
+            "shmem" => stat.shmem = val,
+            "kernel" => stat.kernel = val,
+            "file" => stat.file = val,
+            "file_mapped" => stat.file_mapped = val,
+            _ => {}
+        }
+    }
+    stat
+}
+
+fn reclaim_min_oom_adj(
     current: u64,
+    stat: MemoryStat,
     high: Option<u64>,
     max: Option<u64>,
     high_events_delta: u64,
     some_avg10: f64,
     full_avg10: f64,
-) -> bool {
-    if let Some(h) = high {
-        if h > 0 && current >= h.saturating_mul(9) / 10 {
-            return true;
-        }
+) -> Option<i32> {
+    if max.is_some_and(|m| m > 0 && current >= m.saturating_mul(95) / 100) || full_avg10 >= 25.0 {
+        return Some(EMERGENCY_RECLAIM_MIN_OOM_ADJ);
     }
-    if let Some(m) = max {
-        if m > 0 && current >= m.saturating_mul(85) / 100 {
-            return true;
-        }
+    if max.is_some_and(|m| m > 0 && current >= m.saturating_mul(90) / 100)
+        || high.is_some_and(|h| h > 0 && stat.non_reclaimable_bytes() >= h.saturating_mul(85) / 100)
+        || full_avg10 >= 10.0
+        || some_avg10 >= 25.0
+    {
+        return Some(HARD_RECLAIM_MIN_OOM_ADJ);
     }
-    if high_events_delta > 0 && (some_avg10 >= 15.0 || full_avg10 >= 5.0) {
-        return true;
+    if high.is_some_and(|h| h > 0 && current >= h.saturating_mul(85) / 100)
+        || high_events_delta > 0
+        || (high.is_none() && max.is_none() && (some_avg10 >= 10.0 || full_avg10 >= 2.0))
+    {
+        return Some(SOFT_RECLAIM_MIN_OOM_ADJ);
     }
-    // When MemoryHigh/MemoryMax are enforced on an ancestor host slice above
-    // the container's cgroup namespace, the cell root reads `max`; rely on PSI
-    // memory pressure on the cell root in that case.
-    high.is_none() && max.is_none() && (full_avg10 >= 10.0 || some_avg10 >= 25.0)
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,11 +357,11 @@ struct VictimCandidate {
     rss_kib: u64,
 }
 
-fn select_victim(candidates: &[VictimCandidate]) -> Option<VictimCandidate> {
+fn select_victim(candidates: &[VictimCandidate], min_oom_adj: i32) -> Option<VictimCandidate> {
     candidates
         .iter()
         .copied()
-        .filter(|c| c.oomadj >= MIN_RECLAIM_OOM_ADJ)
+        .filter(|c| c.oomadj >= min_oom_adj)
         .max_by_key(|c| (c.oomadj, c.rss_kib))
 }
 
@@ -332,7 +383,7 @@ fn proc_uid_and_rss_kib(pid: i32) -> Option<(u32, u64)> {
     uid.map(|u| (u, rss_kib))
 }
 
-fn reclaim_one(state: &LmkdState) -> bool {
+fn reclaim_one(state: &LmkdState, min_oom_adj: i32) -> bool {
     let snapshot: Vec<(i32, ProcEntry)> = {
         let map = state.procs.lock().unwrap_or_else(PoisonError::into_inner);
         map.iter().map(|(&pid, &entry)| (pid, entry)).collect()
@@ -358,7 +409,7 @@ fn reclaim_one(state: &LmkdState) -> bool {
             map.remove(&pid);
         }
     }
-    let Some(victim) = select_victim(&candidates) else {
+    let Some(victim) = select_victim(&candidates, min_oom_adj) else {
         return false;
     };
     let killed = unsafe { libc::kill(victim.pid, libc::SIGKILL) } == 0;
@@ -423,9 +474,14 @@ fn spawn_memory_monitor(state: Arc<LmkdState>) {
             let (some_avg10, full_avg10) = fs::read_to_string(cg_dir.join("memory.pressure"))
                 .map(|t| parse_psi_avg10(&t))
                 .unwrap_or((0.0, 0.0));
+            let stat = fs::read_to_string(cg_dir.join("memory.stat"))
+                .map(|t| parse_memory_stat(&t))
+                .unwrap_or_default();
 
-            if should_reclaim(current, high, max, delta, some_avg10, full_avg10) {
-                if reclaim_one(&state) {
+            if let Some(min_adj) =
+                reclaim_min_oom_adj(current, stat, high, max, delta, some_avg10, full_avg10)
+            {
+                if reclaim_one(&state, min_adj) {
                     thread::sleep(Duration::from_millis(250));
                 }
             }
@@ -599,23 +655,27 @@ mod tests {
         let applied = RefCell::new(Vec::new());
         let mut pkt = Vec::new();
         pkt.extend_from_slice(&LMK_PROCS_PRIO.to_be_bytes());
-        for (pid, uid, oomadj) in [(2001_i32, 10201_u32, 200_i32), (2002, 10202, 900)] {
+        for i in 0..10_i32 {
+            let pid = 2001 + i;
+            let uid = 10201 + i as u32;
+            let oomadj: i32 = if i == 0 { 200 } else { 900 };
             pkt.extend_from_slice(&pid.to_be_bytes());
             pkt.extend_from_slice(&uid.to_be_bytes());
             pkt.extend_from_slice(&oomadj.to_be_bytes());
             pkt.extend_from_slice(&0_u32.to_be_bytes());
             pkt.extend_from_slice(&0_u32.to_be_bytes());
         }
+        assert!(pkt.len() > 64);
         assert_eq!(
             handle_packet(&pkt, &state, &|p, a| applied.borrow_mut().push((p, a))),
             None
         );
-        assert_eq!(*applied.borrow(), vec![(2001, 200), (2002, 900)]);
-        assert_eq!(state.procs.lock().unwrap().len(), 2);
+        assert_eq!(applied.borrow().len(), 10);
+        assert_eq!(state.procs.lock().unwrap().len(), 10);
     }
 
     #[test]
-    fn select_victim_prefers_highest_adj_and_protects_foreground() {
+    fn select_victim_prefers_highest_adj_and_respects_tier_threshold() {
         let protected = [
             VictimCandidate {
                 pid: 10,
@@ -636,10 +696,16 @@ mod tests {
                 rss_kib: 300_000,
             },
         ];
-        assert_eq!(select_victim(&protected), None);
+        assert_eq!(select_victim(&protected, EMERGENCY_RECLAIM_MIN_OOM_ADJ), None);
 
         let mixed = [
             protected[1],
+            VictimCandidate {
+                pid: 19,
+                uid: 10101,
+                oomadj: 200,
+                rss_kib: 200_000,
+            },
             VictimCandidate {
                 pid: 20,
                 uid: 10102,
@@ -659,46 +725,77 @@ mod tests {
                 rss_kib: 150_000,
             },
         ];
-        assert_eq!(select_victim(&mixed).map(|v| v.pid), Some(22));
+        assert_eq!(select_victim(&mixed, SOFT_RECLAIM_MIN_OOM_ADJ).map(|v| v.pid), Some(22));
+        // Soft tier spares service (500) and perceptible (200).
+        let no_cached = [protected[1], mixed[1], mixed[2]];
+        assert_eq!(select_victim(&no_cached, SOFT_RECLAIM_MIN_OOM_ADJ), None);
+        // Hard tier reclaims service (500) while still sparing perceptible (200).
+        assert_eq!(select_victim(&no_cached, HARD_RECLAIM_MIN_OOM_ADJ).map(|v| v.pid), Some(20));
+        // Emergency tier reaches perceptible (200) only when nothing higher remains.
+        let perceptible_only = [protected[1], mixed[1]];
+        assert_eq!(select_victim(&perceptible_only, HARD_RECLAIM_MIN_OOM_ADJ), None);
+        assert_eq!(
+            select_victim(&perceptible_only, EMERGENCY_RECLAIM_MIN_OOM_ADJ).map(|v| v.pid),
+            Some(19)
+        );
     }
 
     #[test]
-    fn reclaim_trigger_handles_direct_limits_and_inherited_psi_pressure() {
-        assert!(!should_reclaim(
-            4_000_000_000,
-            Some(10_000_000_000),
-            Some(12_000_000_000),
-            0,
-            0.0,
-            0.0
-        ));
-        assert!(should_reclaim(
-            9_100_000_000,
-            Some(10_000_000_000),
-            Some(12_000_000_000),
-            0,
-            0.0,
-            0.0
-        ));
-        assert!(should_reclaim(
-            10_300_000_000,
-            None,
-            Some(12_000_000_000),
-            0,
-            0.0,
-            0.0
-        ));
-        assert!(should_reclaim(
-            6_000_000_000,
-            Some(10_000_000_000),
-            Some(12_000_000_000),
-            1,
-            20.0,
-            0.0
-        ));
-        assert!(!should_reclaim(1_500_000_000, None, None, 0, 5.0, 1.0));
-        assert!(should_reclaim(12_000_000_000, None, None, 0, 30.0, 2.0));
-        assert!(should_reclaim(12_000_000_000, None, None, 0, 10.0, 12.0));
+    fn memory_stat_parsing_and_two_tier_reclaim_thresholds() {
+        let stat = parse_memory_stat(
+            "anon 980705280\nfile 2014527488\nkernel 224006144\nshmem 252985344\nfile_mapped 1398751232\n",
+        );
+        assert_eq!(stat.anon, 980_705_280);
+        assert_eq!(stat.shmem, 252_985_344);
+        assert_eq!(stat.kernel, 224_006_144);
+        assert_eq!(stat.file, 2_014_527_488);
+        assert_eq!(stat.file_mapped, 1_398_751_232);
+        assert_eq!(
+            stat.non_reclaimable_bytes(),
+            980_705_280 + 252_985_344 + 224_006_144
+        );
+
+        let low_anon = MemoryStat {
+            anon: 950_000_000,
+            shmem: 250_000_000,
+            kernel: 200_000_000,
+            file: 1_800_000_000,
+            file_mapped: 1_300_000_000,
+        };
+        let high = Some(3_221_225_472);
+        let max = Some(4_831_838_208);
+
+        // Comfortably below soft threshold with no pressure -> None.
+        assert_eq!(
+            reclaim_min_oom_adj(2_000_000_000, low_anon, high, max, 0, 0.0, 0.0),
+            None
+        );
+        // Page cache pushes current over 85% of high while non-reclaimable is low -> Soft (700).
+        assert_eq!(
+            reclaim_min_oom_adj(2_900_000_000, low_anon, high, max, 1, 0.2, 0.0),
+            Some(SOFT_RECLAIM_MIN_OOM_ADJ)
+        );
+        // Non-reclaimable memory reaches 85% of high -> Hard (250).
+        let heavy_anon = MemoryStat {
+            anon: 2_400_000_000,
+            shmem: 250_000_000,
+            kernel: 200_000_000,
+            ..low_anon
+        };
+        assert_eq!(
+            reclaim_min_oom_adj(3_100_000_000, heavy_anon, high, max, 0, 0.0, 0.0),
+            Some(HARD_RECLAIM_MIN_OOM_ADJ)
+        );
+        // Near memory.max (95%) -> Emergency (200).
+        assert_eq!(
+            reclaim_min_oom_adj(4_650_000_000, heavy_anon, high, max, 0, 0.0, 0.0),
+            Some(EMERGENCY_RECLAIM_MIN_OOM_ADJ)
+        );
+        // Inherited limits missing (None, None) with mild PSI some pressure -> Soft (700).
+        assert_eq!(
+            reclaim_min_oom_adj(1_500_000_000, low_anon, None, None, 0, 12.0, 0.5),
+            Some(SOFT_RECLAIM_MIN_OOM_ADJ)
+        );
     }
 
     #[test]

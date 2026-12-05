@@ -572,6 +572,13 @@ def save_resource_limits(limits: ResourceLimits) -> tuple[bool, str]:
             "rm -rf /etc/systemd/system.control/droidloomd.service.d /run/systemd/system.control/droidloomd.service.d"
         )
         cmds.append("systemctl daemon-reload")
+        cmds.append(
+            "p=/sys/fs/cgroup/system.slice/droidloomd.service; "
+            "if [ -d \"$p/supervisor\" ]; then "
+            "for f in memory.high memory.max memory.swap.max; do "
+            "[ -f \"$p/$f\" ] && [ -w \"$p/supervisor/$f\" ] && cat \"$p/$f\" > \"$p/supervisor/$f\" || true; "
+            "done; fi"
+        )
 
         res = _run(["pkexec", "/bin/sh", "-c", " ; ".join(cmds)], timeout=60.0)
         if res.returncode != 0:

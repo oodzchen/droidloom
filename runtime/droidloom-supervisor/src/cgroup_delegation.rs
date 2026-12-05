@@ -13,32 +13,77 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 const CONTROLLERS: [&str; 2] = ["memory", "pids"];
+const MEMORY_LIMIT_FILES: [&str; 3] = ["memory.high", "memory.max", "memory.swap.max"];
 
 /// Turns the cell's controllers on in droidloomd's parent group when systemd
-/// delegated that group; does nothing anywhere else.
+/// delegated that group, and mirrors memory limits into the subgroup so the
+/// cell's cgroup namespace can observe and enforce them.
 pub fn enable_delegated_controllers() {
-    let result = fs::read_to_string("/proc/self/cgroup")
-        .and_then(|membership| enable(Path::new("/sys/fs/cgroup"), &membership));
+    let result = fs::read_to_string("/proc/self/cgroup").and_then(|membership| {
+        let root = Path::new("/sys/fs/cgroup");
+        let enabled = enable(root, &membership)?;
+        let synced = sync_limits(root, &membership)?;
+        Ok((enabled, synced))
+    });
     match result {
-        Ok(Some(request)) => eprintln!("droidloomd: delegated cgroup controllers {request}"),
-        Ok(None) => {}
+        Ok((Some(request), synced)) => {
+            eprintln!("droidloomd: delegated cgroup controllers {request}");
+            if !synced.is_empty() {
+                eprintln!(
+                    "droidloomd: mirrored cgroup limits {}",
+                    synced.join(" ")
+                );
+            }
+        }
+        Ok((None, synced)) => {
+            if !synced.is_empty() {
+                eprintln!(
+                    "droidloomd: mirrored cgroup limits {}",
+                    synced.join(" ")
+                );
+            }
+        }
         Err(error) => {
             eprintln!("droidloomd: cell memory and process accounting unavailable: {error}")
         }
     }
 }
 
-fn enable(root: &Path, membership: &str) -> io::Result<Option<String>> {
-    let Some(own) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
-        return Ok(None);
-    };
-    let Some(parent) = Path::new(own.trim()).parent() else {
-        return Ok(None);
-    };
-    let parent = root.join(parent.strip_prefix("/").unwrap_or(parent));
-    if parent == root || !delegated(&parent) {
-        return Ok(None);
+/// Mirrors `memory.high`, `memory.max`, and `memory.swap.max` from the
+/// delegated unit group into `droidloomd`'s subgroup before starting a cell.
+pub fn sync_delegated_memory_limits() {
+    let result = fs::read_to_string("/proc/self/cgroup")
+        .and_then(|membership| sync_limits(Path::new("/sys/fs/cgroup"), &membership));
+    match result {
+        Ok(synced) if !synced.is_empty() => {
+            eprintln!("droidloomd: synced cgroup limits {}", synced.join(" "));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("droidloomd: could not sync delegated memory limits: {error}");
+        }
     }
+}
+
+fn delegated_parent_and_own(
+    root: &Path,
+    membership: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let own_rel = membership.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let own_rel = own_rel.trim();
+    let parent_rel = Path::new(own_rel).parent()?;
+    let parent = root.join(parent_rel.strip_prefix("/").unwrap_or(parent_rel));
+    if parent == root || !delegated(&parent) {
+        return None;
+    }
+    let own = root.join(own_rel.strip_prefix("/").unwrap_or(own_rel));
+    Some((parent, own))
+}
+
+fn enable(root: &Path, membership: &str) -> io::Result<Option<String>> {
+    let Some((parent, _own)) = delegated_parent_and_own(root, membership) else {
+        return Ok(None);
+    };
     let available = fs::read_to_string(parent.join("cgroup.controllers"))?;
     let enabled = fs::read_to_string(parent.join("cgroup.subtree_control"))?;
     let listed =
@@ -54,6 +99,35 @@ fn enable(root: &Path, membership: &str) -> io::Result<Option<String>> {
     let request = request.join(" ");
     fs::write(parent.join("cgroup.subtree_control"), &request)?;
     Ok(Some(request))
+}
+
+fn sync_limits(root: &Path, membership: &str) -> io::Result<Vec<String>> {
+    let Some((parent, own)) = delegated_parent_and_own(root, membership) else {
+        return Ok(Vec::new());
+    };
+    let mut updated = Vec::new();
+    for file in MEMORY_LIMIT_FILES {
+        let parent_path = parent.join(file);
+        let own_path = own.join(file);
+        let parent_val = match fs::read_to_string(&parent_path) {
+            Ok(text) => text.trim().to_owned(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if parent_val.is_empty() {
+            continue;
+        }
+        let own_val = match fs::read_to_string(&own_path) {
+            Ok(text) => text.trim().to_owned(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if own_val != parent_val {
+            fs::write(&own_path, &parent_val)?;
+            updated.push(format!("{file}={parent_val}"));
+        }
+    }
+    Ok(updated)
 }
 
 /// systemd marks a group it delegated with `trusted.delegate=1`, and with
@@ -146,5 +220,54 @@ mod tests {
         );
         assert_eq!(enable(root.path(), "0::/\n").unwrap(), None);
         assert_eq!(enable(root.path(), "1:name=systemd:/\n").unwrap(), None);
+    }
+
+    #[test]
+    fn delegated_parent_limits_mirror_to_subgroup_and_skip_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let unit = group(
+            root.path(),
+            "system.slice/droidloomd.service",
+            "cpu memory pids\n",
+            "+memory +pids\n",
+        );
+        mark_delegated(&unit);
+        let own = unit.join("supervisor");
+        fs::create_dir_all(&own).unwrap();
+
+        fs::write(unit.join("memory.high"), "3221225472\n").unwrap();
+        fs::write(unit.join("memory.max"), "4831838208\n").unwrap();
+        fs::write(own.join("memory.high"), "max\n").unwrap();
+        fs::write(own.join("memory.max"), "max\n").unwrap();
+        // Deliberately omit memory.swap.max to test NotFound resilience.
+
+        let membership = "0::/system.slice/droidloomd.service/supervisor\n";
+        let synced = sync_limits(root.path(), membership).unwrap();
+        assert_eq!(
+            synced,
+            vec!["memory.high=3221225472", "memory.max=4831838208"]
+        );
+        assert_eq!(fs::read_to_string(own.join("memory.high")).unwrap(), "3221225472");
+        assert_eq!(fs::read_to_string(own.join("memory.max")).unwrap(), "4831838208");
+
+        // Second sync when values already match is a no-op.
+        assert!(sync_limits(root.path(), membership).unwrap().is_empty());
+
+        // Clearing parent limit back to "max" propagates back down.
+        fs::write(unit.join("memory.high"), "max\n").unwrap();
+        assert_eq!(
+            sync_limits(root.path(), membership).unwrap(),
+            vec!["memory.high=max"]
+        );
+        assert_eq!(fs::read_to_string(own.join("memory.high")).unwrap(), "max");
+
+        // Non-delegated group stays untouched.
+        let slice = group(root.path(), "system.slice", "memory pids\n", "\n");
+        fs::write(slice.join("memory.high"), "1048576\n").unwrap();
+        assert!(
+            sync_limits(root.path(), "0::/system.slice/droidloomd.service\n")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

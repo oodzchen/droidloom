@@ -12,12 +12,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from droidloom_settings.backend import privilege_governance
 from droidloom_settings.backend.control_client import ControlClient, ControlResponse
 from droidloom_settings.backend.privilege_governance import (
     CURATED_SYSTEM_PACKAGES,
     is_valid_package,
     parse_appops_modes,
     parse_max_cached_processes,
+    set_max_cached_processes,
+    trim_background_memory,
 )
 
 
@@ -43,7 +46,24 @@ class PrivilegeGovernanceTests(unittest.TestCase):
         self.assertTrue(is_valid_package("io.github.muntashirakon.AppManager"))
         self.assertFalse(is_valid_package("../bad"))
         self.assertFalse(is_valid_package("singleword"))
-        self.assertEqual(len(CURATED_SYSTEM_PACKAGES), 13)
+        self.assertEqual(len(CURATED_SYSTEM_PACKAGES), 34)
+        pkgs = [pkg for pkg, _title, _desc in CURATED_SYSTEM_PACKAGES]
+        self.assertEqual(len(pkgs), len(set(pkgs)))
+        for pkg in pkgs:
+            self.assertTrue(is_valid_package(pkg), pkg)
+
+        with (
+            patch.object(privilege_governance, "is_adb_connected", return_value=(True, "127.0.0.1:5555")),
+            patch.object(privilege_governance, "adb_shell", return_value=(True, "null")) as adb_mock,
+        ):
+            ok_lim, _ = set_max_cached_processes(1)
+            self.assertTrue(ok_lim)
+            self.assertIn("max_cached_processes=2", adb_mock.call_args_list[1].args[0])
+
+            ok_trim, msg_trim = trim_background_memory()
+            self.assertTrue(ok_trim)
+            self.assertIn("已清理", msg_trim)
+            self.assertEqual(adb_mock.call_args_list[2].args[0], "am kill-all")
 
     def test_control_client_privilege_requests(self) -> None:
         client = ControlClient("/tmp/nonexistent.sock")

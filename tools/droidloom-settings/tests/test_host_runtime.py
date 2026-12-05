@@ -127,6 +127,18 @@ class HostRuntimeTests(unittest.TestCase):
         self.assertIsNone(inf_parsed.cpu_quota_percent)
         self.assertIsNone(inf_parsed.tasks_max)
 
+    def test_save_resource_limits_syncs_delegated_supervisor_cgroup(self) -> None:
+        fake_res = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(host_runtime, "_run", return_value=fake_res) as run_mock:
+            ok, _msg = host_runtime.save_resource_limits(
+                host_runtime.ResourceLimits(memory_high_mb=3072, memory_max_mb=4608)
+            )
+        self.assertTrue(ok)
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd[:3], ["pkexec", "/bin/sh", "-c"])
+        self.assertIn("/sys/fs/cgroup/system.slice/droidloomd.service", cmd[3])
+        self.assertIn("$p/supervisor/$f", cmd[3])
+
 
 if __name__ == "__main__":
     unittest.main()

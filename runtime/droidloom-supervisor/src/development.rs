@@ -490,6 +490,15 @@ pub fn start_development_cell(
     validate_development_inputs(spec)?;
     crate::host_storage::open_metadata(&spec.data_dir)
         .map_err(|source| io_error("open Android metadata storage", source))?;
+    if let Err(error) = crate::host_storage::reconcile_external_app_data_owners(
+        &spec.data_dir,
+        spec.subordinate_uids.start,
+        spec.subordinate_uids.count,
+    ) {
+        eprintln!(
+            "droidloom-supervisor: failed to reconcile Android external app data owners: {error}"
+        );
+    }
     prepare_host_directories(spec)?;
     let mut network = match DevelopmentNetwork::create(spec) {
         Ok(network) => network,

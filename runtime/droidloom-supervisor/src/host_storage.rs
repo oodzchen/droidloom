@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
 use std::path::Path;
 
 /// Names below `CellSpec::data_dir`, bind mounted at the matching Android paths.
@@ -108,6 +108,107 @@ pub fn open_metadata(parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+const ANDROID_FIRST_APP_UID: u32 = 10_000;
+
+fn is_mapped_app_uid(uid: u32, subuid_start: u32, subuid_count: u32) -> bool {
+    let Some(min_uid) = subuid_start.checked_add(ANDROID_FIRST_APP_UID) else {
+        return false;
+    };
+    let Some(max_uid) = subuid_start.checked_add(subuid_count) else {
+        return false;
+    };
+    uid >= min_uid && uid < max_uid
+}
+
+fn lchown_stale_app_tree(
+    path: &Path,
+    target_uid: u32,
+    subuid_start: u32,
+    subuid_count: u32,
+) -> io::Result<usize> {
+    let meta = fs::symlink_metadata(path)?;
+    let mut fixed = 0usize;
+    if meta.uid() != target_uid && is_mapped_app_uid(meta.uid(), subuid_start, subuid_count) {
+        lchown(path, Some(target_uid), None)?;
+        fixed += 1;
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            fixed += lchown_stale_app_tree(&entry.path(), target_uid, subuid_start, subuid_count)?;
+        }
+    }
+    Ok(fixed)
+}
+
+/// Reconcile stale app UIDs inside `/data/media/0/Android/{data,obb}/<pkg>`.
+///
+/// Earlier releases could leave `<pkg>/{files,cache}` owned by an old app UID
+/// when an app was uninstalled and later reinstalled with a new `u0_a*` UID.
+/// Because external app directories are mode `0770` with group `ext_data_rw`,
+/// the reinstalled app then fails with `EACCES` on its own cache/files tree.
+///
+/// Only entries whose current owner is another mapped Android app UID
+/// (`>= subuid_start + 10000`) are reassigned via `lchown` (never following
+/// symlinks), leaving system/root/media_rw ownership untouched.
+pub fn reconcile_external_app_data_owners(
+    parent: &Path,
+    subuid_start: u32,
+    subuid_count: u32,
+) -> io::Result<usize> {
+    let mut total_fixed = 0usize;
+    for rel in ["data/media/0/Android/data", "data/media/0/Android/obb"] {
+        let base = parent.join(rel);
+        let entries = match fs::read_dir(&base) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for pkg_entry in entries {
+            let pkg_entry = pkg_entry?;
+            let pkg_path = pkg_entry.path();
+            let Ok(pkg_meta) = fs::symlink_metadata(&pkg_path) else {
+                continue;
+            };
+            if !pkg_meta.is_dir() {
+                continue;
+            }
+            let target_uid = pkg_meta.uid();
+            if !is_mapped_app_uid(target_uid, subuid_start, subuid_count) {
+                continue;
+            }
+            let Ok(children) = fs::read_dir(&pkg_path) else {
+                continue;
+            };
+            let mut pkg_fixed = 0usize;
+            for child in children.flatten() {
+                let child_path = child.path();
+                let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+                    continue;
+                };
+                if child_meta.uid() != target_uid
+                    && is_mapped_app_uid(child_meta.uid(), subuid_start, subuid_count)
+                {
+                    pkg_fixed += lchown_stale_app_tree(
+                        &child_path,
+                        target_uid,
+                        subuid_start,
+                        subuid_count,
+                    )?;
+                }
+            }
+            if pkg_fixed > 0 {
+                eprintln!(
+                    "droidloom-supervisor: reconciled {pkg_fixed} stale external storage entries for {} (uid {target_uid})",
+                    pkg_path.display()
+                );
+                total_fixed += pkg_fixed;
+            }
+        }
+    }
+    Ok(total_fixed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +238,27 @@ mod tests {
         fs::set_permissions(&metadata, fs::Permissions::from_mode(0o711)).unwrap();
         open_metadata(root.path()).unwrap();
         assert_eq!(mode(&metadata), 0o711);
+    }
+
+    #[test]
+    fn mapped_app_uid_range_and_empty_reconcile_are_safe() {
+        assert!(!is_mapped_app_uid(0, 100_000, 100_000));
+        assert!(!is_mapped_app_uid(100_000, 100_000, 100_000));
+        assert!(!is_mapped_app_uid(101_023, 100_000, 100_000));
+        assert!(is_mapped_app_uid(110_000, 100_000, 100_000));
+        assert!(is_mapped_app_uid(110_112, 100_000, 100_000));
+        assert!(!is_mapped_app_uid(200_000, 100_000, 100_000));
+
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            reconcile_external_app_data_owners(root.path(), 100_000, 100_000).unwrap(),
+            0
+        );
+        let app_dir = root.path().join("data/media/0/Android/data/com.example.app/files");
+        fs::create_dir_all(&app_dir).unwrap();
+        assert_eq!(
+            reconcile_external_app_data_owners(root.path(), 100_000, 100_000).unwrap(),
+            0
+        );
     }
 }

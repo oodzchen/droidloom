@@ -319,6 +319,156 @@ fn prepare() -> Result<()> {
         .arg("--state-home")
         .arg(state_home))
 }
+const DEFAULT_HOST_IPV4: &str = "10.177.0.1";
+const DEFAULT_CELL_IPV4: &str = "10.177.0.2";
+
+#[derive(Debug, Eq, PartialEq)]
+struct UfwCellNetwork {
+    interface: String,
+    host_ipv4: String,
+    cell_ipv4: String,
+}
+
+fn ufw_cell_network(uid: u32, spec: &Value) -> Option<UfwCellNetwork> {
+    let network = spec.get("network");
+    if network
+        .and_then(|n| n.get("mode"))
+        .and_then(Value::as_str)
+        == Some("offline")
+    {
+        return None;
+    }
+    let host_ipv4 = network
+        .and_then(|n| n.get("host_ipv4"))
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_HOST_IPV4)
+        .to_owned();
+    let cell_ipv4 = network
+        .and_then(|n| n.get("cell_ipv4"))
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_CELL_IPV4)
+        .to_owned();
+    Some(UfwCellNetwork {
+        interface: format!("dlh{uid}"),
+        host_ipv4,
+        cell_ipv4,
+    })
+}
+
+fn ufw_binary() -> Option<&'static str> {
+    ["/usr/sbin/ufw", "/usr/bin/ufw"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+}
+
+fn ufw_status_has_dns_rule(status: &str, net: &UfwCellNetwork) -> bool {
+    status.lines().any(|line| {
+        line.contains("ALLOW IN")
+            && line.contains(&net.interface)
+            && line.contains(&net.host_ipv4)
+            && line.contains("53")
+    })
+}
+
+fn ufw_status_has_route_rule(status: &str, net: &UfwCellNetwork) -> bool {
+    status.lines().any(|line| {
+        line.contains("ALLOW FWD")
+            && line.contains(&net.interface)
+            && line.contains(&net.cell_ipv4)
+    })
+}
+
+fn configure_ufw_rules(uid: u32, spec: &Value) {
+    let Some(net) = ufw_cell_network(uid, spec) else {
+        return;
+    };
+    let Some(ufw) = ufw_binary() else {
+        return;
+    };
+    let Ok(output) = Command::new(ufw)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .args(["status", "verbose"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let status = String::from_utf8_lossy(&output.stdout);
+    if !status.lines().any(|line| line.trim() == "Status: active") {
+        return;
+    }
+    if !ufw_status_has_dns_rule(&status, &net) {
+        let mut cmd = Command::new(ufw);
+        cmd.env("LC_ALL", "C").env("LANGUAGE", "C").args([
+            "allow",
+            "in",
+            "on",
+            &net.interface,
+            "from",
+            &net.cell_ipv4,
+            "to",
+            &net.host_ipv4,
+            "port",
+            "53",
+            "comment",
+            "Droidloom cell DNS",
+        ]);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                println!(
+                    "Droidloom firewall (ufw): allowed cell DNS on {} ({} -> {}:53).",
+                    net.interface, net.cell_ipv4, net.host_ipv4
+                );
+            }
+            Ok(out) => {
+                eprintln!(
+                    "Droidloom warning: failed to add UFW DNS rule (status {}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(error) => {
+                eprintln!("Droidloom warning: failed to run ufw for DNS rule: {error}");
+            }
+        }
+    }
+    if !ufw_status_has_route_rule(&status, &net) {
+        let mut cmd = Command::new(ufw);
+        cmd.env("LC_ALL", "C").env("LANGUAGE", "C").args([
+            "route",
+            "allow",
+            "in",
+            "on",
+            &net.interface,
+            "from",
+            &net.cell_ipv4,
+            "comment",
+            "Droidloom cell outbound",
+        ]);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                println!(
+                    "Droidloom firewall (ufw): allowed cell outbound forwarding on {} ({}).",
+                    net.interface, net.cell_ipv4
+                );
+            }
+            Ok(out) => {
+                eprintln!(
+                    "Droidloom warning: failed to add UFW outbound rule (status {}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(error) => {
+                eprintln!("Droidloom warning: failed to run ufw for outbound rule: {error}");
+            }
+        }
+    }
+}
+
 fn setup(
     uid: u32,
     gpu: Option<GpuChoice>,
@@ -388,6 +538,7 @@ fn setup(
     atomic_write(Path::new(ENVIRONMENT), environment(&graphics).as_bytes(), 0o644)?;
     atomic_write(Path::new(RULE), rule.as_bytes(), 0o644)?;
     atomic_write(Path::new(STATE), &serde_json::to_vec_pretty(&state)?, 0o644)?;
+    configure_ufw_rules(uid, &spec);
     println!(
         "Droidloom is configured for {}. Automatic startup remains disabled.",
         account.name
@@ -639,5 +790,27 @@ mod tests {
         let mut previous = configuration(recipe(), None, 1000, &GpuChoice::Auto, &drm(128)).unwrap();
         previous["data_dir"] = json!("/var/lib/droidloom/../../../home/test");
         assert!(configuration(recipe(), Some(&previous), 1000, &GpuChoice::Auto, &drm(128)).is_err());
+    }
+    #[test]
+    fn ufw_cell_network_extracts_defaults_and_skips_offline() {
+        let default_net = ufw_cell_network(1000, &json!({})).unwrap();
+        assert_eq!(default_net.interface, "dlh1000");
+        assert_eq!(default_net.host_ipv4, "10.177.0.1");
+        assert_eq!(default_net.cell_ipv4, "10.177.0.2");
+
+        let custom = json!({"network": {"mode": "nat", "host_ipv4": "10.188.0.1", "cell_ipv4": "10.188.0.2"}});
+        let custom_net = ufw_cell_network(1001, &custom).unwrap();
+        assert_eq!(custom_net.interface, "dlh1001");
+        assert_eq!(custom_net.host_ipv4, "10.188.0.1");
+        assert_eq!(custom_net.cell_ipv4, "10.188.0.2");
+
+        assert!(ufw_cell_network(1000, &json!({"network": {"mode": "offline"}})).is_none());
+
+        let status = "Status: active\n\
+            10.177.0.1 53 on dlh1000   ALLOW IN    10.177.0.2                 # Droidloom cell DNS\n\
+            Anywhere                   ALLOW FWD   10.177.0.2 on dlh1000      # Droidloom cell outbound\n";
+        assert!(ufw_status_has_dns_rule(status, &default_net));
+        assert!(ufw_status_has_route_rule(status, &default_net));
+        assert!(!ufw_status_has_dns_rule("Status: active\n22/tcp ALLOW IN Anywhere\n", &default_net));
     }
 }

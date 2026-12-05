@@ -173,6 +173,7 @@ pub fn probe(options: &ProbeOptions) -> Report {
     checks.extend(check_cgroups(&view));
     checks.push(check_seccomp(&view, &kernel));
     checks.push(check_network_isolation(&view, &kernel));
+    checks.push(check_host_firewall(&view));
     checks.extend(check_graphics(&view, &kernel));
     checks.push(check_mount_filesystems(&view));
     checks.push(check_lsm(&view));
@@ -599,6 +600,110 @@ fn check_network_isolation(view: &HostView, kernel: &KernelConfig) -> Check {
                 .to_owned()
         }),
     )
+}
+
+fn ufw_enabled(conf: &str) -> bool {
+    conf.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#') && trimmed.eq_ignore_ascii_case("ENABLED=yes")
+    })
+}
+
+fn check_host_firewall(view: &HostView) -> Check {
+    let Some(conf) = view.read("/etc/ufw/ufw.conf") else {
+        return check(
+            "network.host_firewall",
+            "Host firewall compatibility for cell DNS",
+            CheckStatus::Pass,
+            false,
+            vec!["/etc/ufw/ufw.conf not present; UFW is not active".to_owned()],
+            None,
+        );
+    };
+    if !ufw_enabled(&conf) {
+        return check(
+            "network.host_firewall",
+            "Host firewall compatibility for cell DNS",
+            CheckStatus::Pass,
+            false,
+            vec!["UFW is installed but disabled in /etc/ufw/ufw.conf".to_owned()],
+            None,
+        );
+    }
+
+    let (uid, host_ipv4, cell_ipv4) = view
+        .read("/etc/droidloom/cell.json")
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map(|spec| {
+            let uid = spec
+                .get("host_uid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(1000);
+            let net = spec.get("network");
+            let host = net
+                .and_then(|n| n.get("host_ipv4"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("10.177.0.1")
+                .to_owned();
+            let cell = net
+                .and_then(|n| n.get("cell_ipv4"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("10.177.0.2")
+                .to_owned();
+            (uid, host, cell)
+        })
+        .unwrap_or_else(|| (1000, "10.177.0.1".to_owned(), "10.177.0.2".to_owned()));
+    let iface = format!("dlh{uid}");
+    let remediation = format!(
+        "UFW is enabled and may drop Droidloom cell DNS/forwarding. Allow it with:\n  sudo ufw allow in on {iface} from {cell_ipv4} to {host_ipv4} port 53 comment 'Droidloom cell DNS'\n  sudo ufw route allow in on {iface} from {cell_ipv4} comment 'Droidloom cell outbound'"
+    );
+
+    let rules_entry = ["/etc/ufw/user.rules", "/var/lib/ufw/user.rules"]
+        .into_iter()
+        .find_map(|path| view.read(path).map(|content| (path, content)));
+    let Some((rules_path, rules)) = rules_entry else {
+        return check(
+            "network.host_firewall",
+            "Host firewall compatibility for cell DNS",
+            CheckStatus::Unknown,
+            false,
+            vec![
+                "UFW is enabled in /etc/ufw/ufw.conf".to_owned(),
+                "neither /etc/ufw/user.rules nor /var/lib/ufw/user.rules is readable as the current user".to_owned(),
+            ],
+            Some(remediation),
+        );
+    };
+
+    let has_dns = rules.lines().any(|line| {
+        line.contains(&iface) && line.contains("--dport 53") && line.contains("-j ACCEPT")
+    });
+    if has_dns {
+        check(
+            "network.host_firewall",
+            "Host firewall compatibility for cell DNS",
+            CheckStatus::Pass,
+            false,
+            vec![
+                "UFW is enabled in /etc/ufw/ufw.conf".to_owned(),
+                format!("{rules_path} allows {iface} traffic to port 53"),
+            ],
+            None,
+        )
+    } else {
+        check(
+            "network.host_firewall",
+            "Host firewall compatibility for cell DNS",
+            CheckStatus::Warning,
+            false,
+            vec![
+                "UFW is enabled in /etc/ufw/ufw.conf".to_owned(),
+                format!("no ACCEPT rule for {iface} port 53 was found in {rules_path}"),
+            ],
+            Some(remediation),
+        )
+    }
 }
 
 fn check_graphics(view: &HostView, kernel: &KernelConfig) -> Vec<Check> {
@@ -1095,5 +1200,30 @@ mod tests {
             read_bounded(&path, 4).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn host_firewall_check_warns_when_ufw_blocks_cell_dns() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "/etc/ufw/ufw.conf", "ENABLED=yes\n");
+        put(
+            root.path(),
+            "/etc/ufw/user.rules",
+            "-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n",
+        );
+        let view = HostView::new(root.path().to_path_buf());
+        let missing = check_host_firewall(&view);
+        assert_eq!(missing.id, "network.host_firewall");
+        assert_eq!(missing.status, CheckStatus::Warning);
+        assert!(!missing.blocking);
+        assert!(missing.remediation.unwrap().contains("dlh1000"));
+
+        put(
+            root.path(),
+            "/etc/ufw/user.rules",
+            "-A ufw-user-input -i dlh1000 -p udp --dport 53 -s 10.177.0.2 -d 10.177.0.1 -j ACCEPT\n",
+        );
+        let allowed = check_host_firewall(&view);
+        assert_eq!(allowed.status, CheckStatus::Pass);
     }
 }
